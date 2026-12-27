@@ -1,0 +1,651 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* -------------------------------------------------------------------------------------------------
+ * Gyroflux Design System — centralized Base UI styles
+ * Monochrome 2027: zero chromatic accents, explicit property transitions only (never `all`).
+ * ------------------------------------------------------------------------------------------------- */
+
+@layer components {
+  /* Button -------------------------------------------------------------------------------------- */
+  .gf-ds-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background-color: var(--bg-control);
+    color: var(--text-primary);
+    font-family: var(--gf-font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: -0.005em;
+    line-height: 1;
+    white-space: nowrap;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    cursor: pointer;
+    transition:
+      transform 140ms var(--ease-out),
+      background-color 140ms ease,
+      border-color 140ms ease,
+      box-shadow 140ms ease,
+      color 140ms ease,
+      opacity 140ms ease;
+  }
+
+  .gf-ds-btn[data-size="xs"] {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 7px;
+    font-size: 11px;
+  }
+
+  .gf-ds-btn[data-size="sm"] {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 7.5px;
+    font-size: 11.5px;
+  }
+
+  .gf-ds-btn[data-size="md"] {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 8.5px;
+    font-size: 12px;
+  }
+
+  .gf-ds-btn[data-size="lg"] {
+    height: 36px;
+    padding: 0 14px;
+    border-radius: 9.5px;
+    font-size: 12.5px;
+  }
+
+  .gf-ds-btn[data-variant="primary"] {
+    background: linear-gradient(180deg, var(--btn-primary-top) 0%, var(--btn-primary-bottom) 100%);
+    border-color: transparent;
+    color: var(--solid-fg);
+    box-shadow: var(--shadow-btn-primary);
+  }
+
+  .gf-ds-btn[data-variant="secondary"] {
+    background: linear-gradient(180deg, var(--btn-top) 0%, var(--btn-bottom) 100%);
+    border-color: var(--btn-border);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-btn);
+  }
+
+  .gf-ds-btn[data-variant="ghost"] {
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-secondary);
+    box-shadow: none;
+  }
+
+  @media (hover: hover) {
+    .gf-ds-btn[data-variant="primary"]:hover:not([data-disabled]):not(:disabled) {
+      background: linear-gradient(
+        180deg,
+        var(--btn-primary-top-hover) 0%,
+        var(--btn-primary-bottom-hover) 100%
+      );
+      border-color: transparent;
+      box-shadow: var(--shadow-btn-primary);
+    }
+
+    .gf-ds-btn[data-variant="secondary"]:hover:not([data-disabled]):not(:disabled) {
+      background: linear-gradient(180deg, var(--btn-top-hover) 0%, var(--btn-bottom-hover) 100%);
+      border-color: var(--btn-border-hover);
+      box-shadow: var(--shadow-btn-hover);
+    }
+
+    .gf-ds-btn[data-variant="ghost"]:hover:not([data-disabled]):not(:disabled) {
+      background-color: var(--bg-control);
+      border-color: transparent;
+      color: var(--text-primary);
+    }
+  }
+
+  .gf-ds-btn:active:not([data-disabled]):not(:disabled) {
+    transform: scale(0.97);
+    box-shadow: var(--shadow-btn-pressed);
+  }
+
+  .gf-ds-btn[data-active="true"]:not([data-disabled]):not(:disabled) {
+    background: linear-gradient(180deg, var(--btn-primary-top) 0%, var(--btn-primary-bottom) 100%);
+    border-color: transparent;
+    color: var(--solid-fg);
+    box-shadow: var(--shadow-btn-primary);
+  }
+
+  @media (hover: hover) {
+    .gf-ds-btn[data-active="true"]:hover:not([data-disabled]):not(:disabled) {
+      background: linear-gradient(
+        180deg,
+        var(--btn-primary-top-hover) 0%,
+        var(--btn-primary-bottom-hover) 100%
+      );
+      border-color: transparent;
+      color: var(--solid-fg);
+    }
+  }
+
+  .gf-ds-btn[data-disabled],
+  .gf-ds-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+    box-shadow: none;
+  }
+
+  /* Switch -------------------------------------------------------------------------------------- */
+  .gf-ds-switch-root {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    width: 30px;
+    height: 17px;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background-color: var(--bg-control);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition:
+      background-color 150ms ease,
+      border-color 150ms ease,
+      opacity 150ms ease;
+  }
+
+  .gf-ds-switch-root[data-checked] {
+    background-color: var(--solid-bg);
+    border-color: var(--solid-bg);
+  }
+
+  .gf-ds-switch-root[data-disabled],
+  .gf-ds-switch-root:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .gf-ds-switch-thumb {
+    display: block;
+    width: 11px;
+    height: 11px;
+    border-radius: 999px;
+    background-color: var(--switch-thumb-off);
+    transform: translateX(2px);
+    transition:
+      transform 150ms var(--ease-out),
+      background-color 150ms ease;
+    will-change: transform;
+  }
+
+  .gf-ds-switch-root[data-checked] .gf-ds-switch-thumb {
+    background-color: var(--switch-thumb-on);
+    transform: translateX(16px);
+  }
+
+  @media (hover: hover) {
+    .gf-ds-switch-root:hover:not([data-disabled]):not(:disabled) {
+      border-color: var(--text-muted);
+    }
+  }
+
+  /* Slider -------------------------------------------------------------------------------------- */
+  .gf-ds-slider-track {
+    position: relative;
+    display: flex;
+    align-items: center;
+    width: 100%;
+    height: 2px;
+    border-radius: 999px;
+    background-color: var(--track);
+    user-select: none;
+    touch-action: none;
+  }
+
+  .gf-ds-slider-indicator {
+    position: absolute;
+    left: 0;
+    height: 100%;
+    border-radius: 999px;
+    background-color: var(--fill);
+  }
+
+  .gf-ds-slider-thumb {
+    position: relative;
+    display: block;
+    width: 3px;
+    height: 13px;
+    border-radius: 1px;
+    border: 0;
+    padding: 0;
+    background-color: var(--fill);
+    box-shadow: 0 0 0 1px var(--bg-panel);
+    cursor: grab;
+    transform: scaleY(1);
+    transition:
+      transform 140ms var(--ease-out),
+      opacity 140ms ease,
+      box-shadow 140ms ease;
+    will-change: transform;
+  }
+
+  @media (hover: hover) {
+    .gf-ds-slider-thumb:hover {
+      transform: scaleY(1.18);
+    }
+  }
+
+  .gf-ds-slider-thumb[data-dragging] {
+    cursor: grabbing;
+    transform: scaleY(1.25);
+    box-shadow: 0 0 0 1.5px var(--bg-panel);
+  }
+
+  .gf-ds-slider-thumb:focus-visible {
+    outline: 1.5px solid var(--text-primary);
+    outline-offset: 2px;
+  }
+
+  /* Popup / shared Base UI positioning surface -------------------------------------------------- */
+  .gf-ds-popup {
+    transform-origin: var(--transform-origin);
+    background-color: var(--bg-panel);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: var(--shadow-panel);
+    outline: none;
+    opacity: 1;
+    transform: scale(1);
+    transition:
+      opacity 150ms var(--ease-out),
+      transform 150ms var(--ease-out);
+    will-change: transform, opacity;
+  }
+
+  .gf-ds-popup[data-starting-style],
+  .gf-ds-popup[data-ending-style] {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+
+  /* Select item --------------------------------------------------------------------------------- */
+  .gf-ds-select-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 28px;
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    line-height: 1;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    cursor: default;
+    user-select: none;
+    outline: none;
+    transition:
+      background-color 110ms ease,
+      color 110ms ease,
+      opacity 110ms ease;
+  }
+
+  .gf-ds-select-item[data-highlighted] {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .gf-ds-select-item[data-selected] {
+    background-color: var(--bg-control);
+    color: var(--text-primary);
+    font-weight: 500;
+  }
+
+  .gf-ds-select-item[data-highlighted][data-selected] {
+    background-color: var(--bg-hover);
+  }
+
+  .gf-ds-select-item[data-disabled] {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  /* Tooltip ------------------------------------------------------------------------------------- */
+  .gf-ds-tooltip {
+    transform-origin: var(--transform-origin);
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background-color: var(--bg-panel);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-panel);
+    font-family: var(--gf-font-sans);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.25;
+    letter-spacing: -0.005em;
+    white-space: nowrap;
+    user-select: none;
+    pointer-events: none;
+    opacity: 1;
+    transform: scale(1);
+    transition:
+      transform 125ms var(--ease-out),
+      opacity 125ms var(--ease-out);
+  }
+
+  .gf-ds-tooltip[data-starting-style],
+  .gf-ds-tooltip[data-ending-style] {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+
+  .gf-ds-tooltip[data-instant] {
+    transition-duration: 0ms;
+  }
+
+  /* Collapsible --------------------------------------------------------------------------------- */
+  .gf-ds-collapsible-panel {
+    height: var(--collapsible-panel-height);
+    overflow: hidden;
+    opacity: 1;
+    transition:
+      height 190ms var(--ease-out),
+      opacity 160ms ease;
+  }
+
+  .gf-ds-collapsible-panel[data-starting-style],
+  .gf-ds-collapsible-panel[data-ending-style] {
+    height: 0;
+    opacity: 0;
+  }
+
+  /* Backdrop (dialog / drawer scrim) ------------------------------------------------------------ */
+  .gf-ds-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: var(--scrim);
+    -webkit-backdrop-filter: blur(4px);
+    backdrop-filter: blur(4px);
+    overscroll-behavior: contain;
+    opacity: 1;
+    transition: opacity 200ms var(--ease-out);
+  }
+
+  .gf-ds-backdrop[data-starting-style],
+  .gf-ds-backdrop[data-ending-style] {
+    opacity: 0;
+  }
+
+  /* Dialog (Base UI modal popup, bottom-docked Vaul sheet on narrow screens) -------------------- */
+  .gf-ds-dialog {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    width: min(560px, calc(100vw - 32px));
+    max-height: calc(100dvh - 32px);
+    overflow: hidden;
+    overscroll-behavior: contain;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background-color: var(--bg-panel);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-panel);
+    outline: none;
+    transform-origin: center;
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1) translateY(0);
+    transition:
+      opacity 160ms var(--ease-out),
+      transform 180ms var(--ease-out);
+    will-change: transform, opacity;
+  }
+
+  .gf-ds-dialog[data-starting-style],
+  .gf-ds-dialog[data-ending-style] {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.96) translateY(4px);
+  }
+
+  @media (max-width: 639px) {
+    .gf-ds-dialog {
+      top: auto;
+      bottom: 0;
+      left: 0;
+      width: 100%;
+      max-width: 100%;
+      max-height: 88dvh;
+      border-left: 0;
+      border-right: 0;
+      border-bottom: 0;
+      border-radius: 18px 18px 0 0;
+      padding-bottom: env(safe-area-inset-bottom);
+      transform-origin: center bottom;
+      transform: translate3d(0, 0, 0);
+      transition:
+        opacity 200ms var(--ease-drawer),
+        transform 280ms var(--ease-drawer);
+    }
+
+    .gf-ds-dialog[data-starting-style],
+    .gf-ds-dialog[data-ending-style] {
+      opacity: 0.9;
+      transform: translate3d(0, 100%, 0);
+    }
+  }
+
+  /* Drawer (Base UI 1.10 Drawer.Popup with live swipe transform) ------------------------------- */
+  .gf-ds-drawer-popup {
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    z-index: 50;
+    max-height: 84dvh;
+    overflow: auto;
+    overscroll-behavior: contain;
+    border-top: 1px solid var(--border);
+    border-radius: 18px 18px 0 0;
+    background-color: var(--bg-shell);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-panel);
+    outline: none;
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+    transform: translate3d(0, var(--drawer-swipe-movement-y, 0px), 0);
+    transition: transform 320ms var(--ease-drawer);
+    will-change: transform;
+  }
+
+  .gf-ds-drawer-popup[data-swiping] {
+    transition: none;
+  }
+
+  .gf-ds-drawer-popup[data-starting-style],
+  .gf-ds-drawer-popup[data-ending-style] {
+    transform: translate3d(0, 100%, 0);
+  }
+
+  /* Tabs ---------------------------------------------------------------------------------------- */
+  .gf-ds-tabs-list {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background-color: var(--bg-well);
+    box-shadow: inset 0 1px 2px var(--sh-inset);
+  }
+
+  .gf-ds-tabs-tab {
+    position: relative;
+    z-index: 1;
+    display: inline-flex;
+    flex: 1 1 0%;
+    align-items: center;
+    justify-content: center;
+    height: 24px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: var(--gf-font-sans);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: -0.005em;
+    white-space: nowrap;
+    user-select: none;
+    cursor: pointer;
+    outline: none;
+    transition:
+      color 140ms ease,
+      opacity 140ms ease;
+  }
+
+  @media (hover: hover) {
+    .gf-ds-tabs-tab:hover:not([data-disabled]):not([data-active]) {
+      color: var(--text-primary);
+    }
+  }
+
+  .gf-ds-tabs-tab[data-active] {
+    color: var(--text-primary);
+  }
+
+  .gf-ds-tabs-tab[data-disabled] {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .gf-ds-tabs-indicator {
+    position: absolute;
+    top: 2px;
+    left: 0;
+    z-index: 0;
+    height: calc(100% - 4px);
+    width: var(--active-tab-width);
+    border-radius: 7px;
+    border: 1px solid var(--btn-border);
+    background: linear-gradient(180deg, var(--btn-top) 0%, var(--btn-bottom) 100%);
+    box-shadow: var(--shadow-btn);
+    transform: translateX(var(--active-tab-left));
+    transition:
+      transform 180ms var(--ease-out),
+      width 180ms var(--ease-out);
+    will-change: transform, width;
+    pointer-events: none;
+  }
+
+  /* Select trigger (matches elevated secondary button surface) ---------------------------------- */
+  .gf-ds-select-trigger {
+    background: linear-gradient(180deg, var(--btn-top) 0%, var(--btn-bottom) 100%);
+    border: 1px solid var(--btn-border);
+    box-shadow: var(--shadow-btn);
+    transition:
+      background-color 140ms ease,
+      border-color 140ms ease,
+      box-shadow 140ms ease,
+      opacity 140ms ease;
+  }
+
+  @media (hover: hover) {
+    .gf-ds-select-trigger:hover:not(:disabled):not([data-disabled]) {
+      background: linear-gradient(180deg, var(--btn-top-hover) 0%, var(--btn-bottom-hover) 100%);
+      border-color: var(--btn-border-hover);
+      box-shadow: var(--shadow-btn-hover);
+    }
+  }
+
+  .gf-ds-select-trigger[aria-expanded="true"] {
+    background: linear-gradient(180deg, var(--btn-top-hover) 0%, var(--btn-bottom-hover) 100%);
+    border-color: var(--btn-border-hover);
+  }
+
+  /* Input (recessed well surface) --------------------------------------------------------------- */
+  .gf-ds-input {
+    display: block;
+    width: 100%;
+    height: 30px;
+    padding: 0 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background-color: var(--bg-well);
+    box-shadow: inset 0 1px 2px var(--sh-inset);
+    color: var(--text-primary);
+    font-family: var(--gf-font-sans);
+    font-size: 12px;
+    line-height: 1;
+    outline: none;
+    transition:
+      border-color 140ms ease,
+      background-color 140ms ease,
+      opacity 140ms ease;
+  }
+
+  .gf-ds-input::placeholder {
+    color: var(--text-muted);
+  }
+
+  @media (hover: hover) {
+    .gf-ds-input:hover:not(:disabled):not([data-disabled]) {
+      border-color: var(--border-strong);
+    }
+  }
+
+  .gf-ds-input:focus-visible,
+  .gf-ds-input:focus {
+    border-color: var(--text-primary);
+    outline: none;
+  }
+
+  .gf-ds-input:disabled,
+  .gf-ds-input[data-disabled] {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .gf-ds-input[type="number"] {
+    font-variant-numeric: tabular-nums;
+    appearance: textfield;
+    -moz-appearance: textfield;
+  }
+
+  .gf-ds-input[type="number"]::-webkit-outer-spin-button,
+  .gf-ds-input[type="number"]::-webkit-inner-spin-button {
+    appearance: none;
+    margin: 0;
+  }
+
+  /* Progress ------------------------------------------------------------------------------------ */
+  .gf-ds-progress-track {
+    position: relative;
+    width: 100%;
+    height: 2px;
+    overflow: hidden;
+    border-radius: 999px;
+    background-color: var(--track);
+  }
+
+  .gf-ds-progress-indicator {
+    width: 100%;
+    height: 100%;
+    border-radius: 999px;
+    background-color: var(--fill);
+    transition: transform 180ms var(--ease-out);
+    will-change: transform;
+  }
+}
