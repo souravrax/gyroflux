@@ -1,0 +1,51 @@
+Gyroflux Web
+Copyright (C) 2026 Gyroflux contributors
+
+This repository is a fork of Gyroflow (https://github.com/gyroflow/gyroflow),
+the open-source video stabilization project using gyroscope data.
+
+Gyroflow upstream copyright notices preserved:
+
+    Copyright © 2021-2026 Adrian <adrian.eddy@gmail.com>
+    Copyright © 2021-2022 Elvin Chen
+    Copyright © 2021-2022 Aphobius
+    Copyright © 2021-2022 Marc Roeschlin, Maik <myco at gmx>
+    and other Gyroflow contributors
+
+Gyroflux Web is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version (GPL-3.0-or-later).
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+The full license text, including the upstream Gyroflow additional permissions
+under section 7 (app store distribution and linking/combining with mdk-sdk), is
+included in the `LICENSE` file in this repository. If the `LICENSE` file is not
+present, see <https://www.gnu.org/licenses/>.
+
+Modifications in Gyroflux (relative to upstream Gyroflow) include the browser
+WebAssembly wrapper in `crates/gyroflux-wasm`, the client-side web application
+in `web/`, the lens-profile bundling script `scripts/pack_lens_profiles.py`,
+and associated build/deployment configuration. These modifications are also
+licensed under GPL-3.0-or-later.
+
+Bundled lens profiles in `resources/camera_presets/profiles.cbor.gz` and the
+curated web bundle in `web/public/lens_profiles.json` are derived from the
+Gyroflow lens profile database. Individual profiles retain their own
+`calibrated_by` and `official` metadata; the database and its contents are
+distributed under the same GPL-3.0-or-later terms.
+
+Third-party components retain their respective licenses, including:
+- `telemetry-parser` (GPL-3.0-or-later)
+- `wgpu` / WGSL shader ecosystem (MIT/Apache-2.0)
+- `wasm-bindgen`, `js-sys`, `web-sys`, `serde`, `serde_json`, `bytemuck`,
+  `console_error_panic_hook`, `log` (MIT/Apache-2.0)
+- React, Vite, Tailwind CSS, TypeScript, `@base-ui/react`, `@phosphor-icons/react`,
+  `mp4box.js`, `mp4-muxer`, and other npm dependencies (their respective licenses)
+- Google Fonts `Plus Jakarta Sans` and `JetBrains Mono` (SIL Open Font License 1.1)
+
+Corresponding source code is available at <https://github.com/souravrax/gyroflux>
+and, for upstream Gyroflow, at <https://github.com/gyroflow/gyroflow>.
