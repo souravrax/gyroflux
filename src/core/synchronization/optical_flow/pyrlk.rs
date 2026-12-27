@@ -42,11 +42,14 @@ impl OFPyrLK {
 
     pub fn detect_features(timestamp_us: i64, img: Arc<image::GrayImage>, width: u32, height: u32, klt: Option<Arc<PairKlt>>) -> Self {
         // The image's rows are its width apart, which can be more than `width`
-        let features = match &klt {
+        #[cfg(not(target_arch = "wasm32"))]
+        let features: Vec<[f32; 2]> = match &klt {
             Some(klt) => klt.corners(timestamp_us, img.as_raw(), (width, height), img.width() as usize, Self::MAX_FEATURES, QUALITY, MIN_DISTANCE)
                 .unwrap_or_else(|e| { log::debug!("PyrLK: no corners at {timestamp_us} us: {e}"); Vec::new() }),
             None => Vec::new(),
         };
+        #[cfg(target_arch = "wasm32")]
+        let features: Vec<[f32; 2]> = Vec::new();
         Self {
             features: features.into_iter().map(|p| (p[0], p[1])).collect(),
             size: (width as i32, height as i32),
@@ -66,6 +69,13 @@ impl OpticalFlowTrait for OFPyrLK {
     fn features(&self) -> &Vec<(f32, f32)> { &self.features }
 
     fn optical_flow_to(&self, to: &OpticalFlowMethod) -> OpticalFlowPair {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = to;
+            return None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         let OpticalFlowMethod::OFPyrLK(next) = to else { return None };
         // Before the images: those are let go of once both pairs of a frame are done
         if let Some(matched) = self.matched_points.read().get(&next.timestamp_us) {
@@ -91,6 +101,7 @@ impl OpticalFlowTrait for OFPyrLK {
             next.used.fetch_add(1, SeqCst);
         }
         Some((pts1, pts2))
+        }
     }
     fn can_cleanup(&self) -> bool {
         self.used.load(SeqCst) == 2

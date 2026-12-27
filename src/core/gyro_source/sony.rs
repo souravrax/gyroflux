@@ -3,6 +3,7 @@
 
 use telemetry_parser::tags_impl::{ GroupedTagMap, TagMap, GetWithType, GroupId, TagId, TagValue, TimeVector3 };
 use super::{ FileMetadata, CameraStabData, TimeIMU, splines, MeshCorrections, MeshTable, MeshFrame, MESH_HEADER };
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::iter::{ ParallelIterator, ParallelExtend, IntoParallelIterator };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -299,7 +300,7 @@ pub fn gyro_packet_timing(gyro: &TagMap) -> Option<GyroPacketTiming> {
 /// between frames. Returns false and leaves `imu` untouched when the packets don't add up to the sample list.
 /// `origins`, the sample each reading came from, are kept with their readings.
 pub fn retime_imu_from_packets(imu: &mut Vec<TimeIMU>, origins: &mut Vec<usize>, samples: &[telemetry_parser::util::SampleInfo]) -> bool {
-    let started = std::time::Instant::now();
+    let started = crate::util::Instant::now();
     // Validate the packets frame by frame first, then write the timestamps in place in a single pass over the samples
     struct Packet { start_ms: f64, period_ms: f64, count: usize }
     let mut packets = Vec::with_capacity(samples.len());
@@ -935,10 +936,14 @@ pub fn stab_calc_splines(md: &FileMetadata, is_temp: &ISTemp, segments: &[StabSe
     // (`per_frame::table`) and filled in place, the computed frames first
     let mut per_frame_data: Vec<CameraStabData> = super::per_frame::table(to + 1, "Sony stabilizer data")?;
     let incomplete = AtomicUsize::new(0);
-    per_frame_data.par_extend((from..=to).into_par_iter().map(|frame| frame_data(frame).unwrap_or_else(|| {
+    let compute_frame = |frame: usize| frame_data(frame).unwrap_or_else(|| {
         incomplete.fetch_add(1, Ordering::Relaxed);
         CameraStabData::default()
-    })));
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    per_frame_data.par_extend((from..=to).into_par_iter().map(compute_frame));
+    #[cfg(target_arch = "wasm32")]
+    per_frame_data.extend((from..=to).map(compute_frame));
 
     let incomplete = incomplete.into_inner();
     if incomplete == num_frames {
@@ -1091,13 +1096,17 @@ fn append_row_coefficients(mesh: &mut Vec<f64>, divisions: (usize, usize), size_
 /// the kernels' inverse lookup lands from the source position the camera's mesh maps back to it
 pub fn inverse_residual(forward: &[f64], inverse: &[f64], size: (f64, f64)) -> f64 {
     let n = MESH_RESIDUAL_GRID;
-    (0..n * n).into_par_iter().map(|i| {
+    let eval = |i: usize| {
         let q = (size.0 * (i % n) as f64 / (n - 1) as f64, size.1 * (i / n) as f64 / (n - 1) as f64);
         let p = interpolate_mesh(q.0, q.1, size, inverse);
         let r = interpolate_mesh(p.x, p.y, size, forward);
         let residual = ((r.x - q.0).powi(2) + (r.y - q.1).powi(2)).sqrt();
         if residual.is_finite() { residual } else { f64::INFINITY }
-    }).reduce(|| 0.0, f64::max)
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    { (0..n * n).into_par_iter().map(eval).reduce(|| 0.0, f64::max) }
+    #[cfg(target_arch = "wasm32")]
+    { (0..n * n).map(eval).fold(0.0, f64::max) }
 }
 
 /// The forward and inverse blocks of one mesh (`MESH_HEADER` describes the layout; the capture area slots stay zero,
@@ -1131,7 +1140,10 @@ fn build_mesh_table(mesh_data: &serde_json::Value, size: (f64, f64), divisions: 
     // The inverse on the same grid: where every node position comes from through the camera's mesh
     let step = (size.0 / (divisions.0 - 1) as f64, size.1 / (divisions.1 - 1) as f64);
     let grid: Vec<(f64, f64)> = (0..divisions.1).flat_map(|y| (0..divisions.0).map(move |x| (step.0 * x as f64, step.1 * y as f64))).collect();
+    #[cfg(not(target_arch = "wasm32"))]
     let inverted: Option<Vec<(f64, f64)>> = grid.into_par_iter().map(|(x, y)| inverse_interpolate_mesh(x, y, size, &mesh).ok()).collect();
+    #[cfg(target_arch = "wasm32")]
+    let inverted: Option<Vec<(f64, f64)>> = grid.into_iter().map(|(x, y)| inverse_interpolate_mesh(x, y, size, &mesh).ok()).collect();
     let Some(inverted) = inverted else {
         log::error!("Mesh correction: the mesh could not be inverted");
         return None;

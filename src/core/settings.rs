@@ -1,13 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright © 2024 Adrian <adrian.eddy at gmail>
 
+#[cfg(not(target_arch = "wasm32"))]
 use app_dirs2::{ AppDataType, AppInfo };
 use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::sync::{ Arc, atomic::{ AtomicUsize, Ordering::SeqCst } };
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{ AtomicUsize, Ordering::SeqCst };
 use std::path::PathBuf;
 
 pub fn data_dir() -> PathBuf {
+    #[cfg(target_arch = "wasm32")]
+    {
+        return PathBuf::new();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
     PATH.get_or_init(|| {
@@ -66,6 +75,7 @@ pub fn data_dir() -> PathBuf {
         }
         path
     }).clone()
+    }
 }
 
 pub fn get_all() -> HashMap<String, serde_json::Value> {
@@ -103,11 +113,14 @@ fn map() -> Arc<RwLock<HashMap<String, serde_json::Value>>> {
     static MAP: std::sync::OnceLock<Arc<RwLock<HashMap<String, serde_json::Value>>>> = std::sync::OnceLock::new();
     MAP.get_or_init(|| {
         let mut map = HashMap::new();
-        let file = data_dir().join("settings.json");
-        log::info!("Settings file path: {}", file.display());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let file = data_dir().join("settings.json");
+            log::info!("Settings file path: {}", file.display());
 
-        if let Ok(v) = serde_json::from_str::<HashMap<String, serde_json::Value>>(&std::fs::read_to_string(file).unwrap_or_default()) {
-            map = v;
+            if let Ok(v) = serde_json::from_str::<HashMap<String, serde_json::Value>>(&std::fs::read_to_string(file).unwrap_or_default()) {
+                map = v;
+            }
         }
         migrate(&mut map);
 
@@ -143,30 +156,37 @@ fn migrate(map: &mut HashMap<String, serde_json::Value>) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn timestamp() -> usize { std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap().as_secs() as usize }
 fn spawn_store_thread() {
-    static STORE_TIMEOUT: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static STORE_TIMEOUT: AtomicUsize = AtomicUsize::new(0);
 
-    let is_thread_running = STORE_TIMEOUT.load(SeqCst) != 0;
-    STORE_TIMEOUT.store(timestamp() + 1, SeqCst); // 1 second
+        let is_thread_running = STORE_TIMEOUT.load(SeqCst) != 0;
+        STORE_TIMEOUT.store(timestamp() + 1, SeqCst); // 1 second
 
-    if is_thread_running { return; }
-    std::thread::spawn(|| {
-        while STORE_TIMEOUT.load(SeqCst) > timestamp() {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-        store();
-        STORE_TIMEOUT.store(0, SeqCst);
-    });
+        if is_thread_running { return; }
+        std::thread::spawn(|| {
+            while STORE_TIMEOUT.load(SeqCst) > timestamp() {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            store();
+            STORE_TIMEOUT.store(0, SeqCst);
+        });
+    }
 }
 
 fn store() {
-    let file = data_dir().join("settings.json");
-    let map = map().read().clone();
-    let json = serde_json::to_string_pretty(&map).unwrap();
-    if let Err(e) = std::fs::write(&file, json) {
-        log::error!("Failed to write the settings file {file:?}: {e:?}");
-    } else {
-        log::info!("Settings saved to {file:?}");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let file = data_dir().join("settings.json");
+        let map = map().read().clone();
+        let json = serde_json::to_string_pretty(&map).unwrap();
+        if let Err(e) = std::fs::write(&file, json) {
+            log::error!("Failed to write the settings file {file:?}: {e:?}");
+        } else {
+            log::info!("Settings saved to {file:?}");
+        }
     }
 }

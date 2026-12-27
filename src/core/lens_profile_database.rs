@@ -82,7 +82,7 @@ impl LensProfileDatabase {
     pub fn load_all(&mut self) {
         log::info!("Lens profiles directory: {:?}", Self::get_path());
 
-        let _time = std::time::Instant::now();
+        let _time = crate::util::Instant::now();
 
         // `relative` is the file's path in the lens profile folder
         let mut load = |data: DataSource, f_name: &str, relative: &str| {
@@ -158,6 +158,7 @@ impl LensProfileDatabase {
 
         let mut bundle_loaded = false;
 
+        #[cfg(not(target_arch = "wasm32"))]
         let mut load_from_dir = |dir: PathBuf| {
             walkdir::WalkDir::new(&dir).into_iter().for_each(|e| {
                 if let Ok(entry) = e {
@@ -188,10 +189,13 @@ impl LensProfileDatabase {
             });
         };
 
-        let preferred_path = crate::settings::data_dir().join("lens_profiles");
-        if preferred_path.exists() && std::fs::read_dir(&preferred_path).map(|x| x.count()).unwrap_or(0) > 0 {
-            ::log::info!("Loading lens profiles from {}", preferred_path.display());
-            load_from_dir(preferred_path);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let preferred_path = crate::settings::data_dir().join("lens_profiles");
+            if preferred_path.exists() && std::fs::read_dir(&preferred_path).map(|x| x.count()).unwrap_or(0) > 0 {
+                ::log::info!("Loading lens profiles from {}", preferred_path.display());
+                load_from_dir(preferred_path);
+            }
         }
 
         #[cfg(any(target_os = "android", target_os = "ios", feature = "bundle-lens-profiles"))]
@@ -209,7 +213,7 @@ impl LensProfileDatabase {
             }
         }
 
-        #[cfg(not(any(target_os = "android", target_os = "ios", feature = "bundle-lens-profiles")))]
+        #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "android", target_os = "ios", feature = "bundle-lens-profiles"))))]
         {
             load_from_dir(Self::get_path());
         }
@@ -401,6 +405,9 @@ impl LensProfileDatabase {
     }
     pub fn get_by_id(&self, id: &str) -> Option<&LensProfile> {
         self.map.get(id)
+    }
+    pub fn insert_profile(&mut self, id: String, profile: LensProfile) {
+        self.map.insert(id, profile);
     }
     /// The profile a file's lens profile reference names (.gcsv `lensprofile`, Gyroflow protobuf `lens_profile`): the
     /// profile of that identifier or key, else that of a lens profile file (not a preset) by its path in the lens profile

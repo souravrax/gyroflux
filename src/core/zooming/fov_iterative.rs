@@ -5,6 +5,7 @@ use super::*;
 use crate::stabilization::undistort_points_with_rolling_shutter;
 use crate::keyframes::*;
 use parking_lot::RwLock;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::iter::{ ParallelIterator, IntoParallelIterator };
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -46,21 +47,24 @@ impl FieldOfViewAlgorithm for FovIterative<'_> {
 
         let cp = Point2D(self.input_dim.0 / 2.0, self.input_dim.1 / 2.0);
         let mut fov_values: Vec<f64> = if keyframes.is_keyframed(&KeyframeType::ZoomingCenterX) || keyframes.is_keyframed(&KeyframeType::ZoomingCenterY) || keyframes.is_keyframed(&KeyframeType::LensCorrectionStrength) {
-            timestamps.into_par_iter()
-                .map(|&(frame, ts)| {
-                    let adaptive_zoom_center_x = self.compute_params.keyframes.value_at_video_timestamp(&KeyframeType::ZoomingCenterX, ts).unwrap_or(self.compute_params.adaptive_zoom_center_offset.0);
-                    let adaptive_zoom_center_y = self.compute_params.keyframes.value_at_video_timestamp(&KeyframeType::ZoomingCenterY, ts).unwrap_or(self.compute_params.adaptive_zoom_center_offset.1);
-                    let lens_correction_amount = self.compute_params.keyframes.value_at_video_timestamp(&KeyframeType::LensCorrectionStrength, ts).unwrap_or(self.compute_params.lens_correction_amount);
+            let compute_one = |&(frame, ts): &(usize, f64)| {
+                let adaptive_zoom_center_x = self.compute_params.keyframes.value_at_video_timestamp(&KeyframeType::ZoomingCenterX, ts).unwrap_or(self.compute_params.adaptive_zoom_center_offset.0);
+                let adaptive_zoom_center_y = self.compute_params.keyframes.value_at_video_timestamp(&KeyframeType::ZoomingCenterY, ts).unwrap_or(self.compute_params.adaptive_zoom_center_offset.1);
+                let lens_correction_amount = self.compute_params.keyframes.value_at_video_timestamp(&KeyframeType::LensCorrectionStrength, ts).unwrap_or(self.compute_params.lens_correction_amount);
 
-                    let kv = (adaptive_zoom_center_x, adaptive_zoom_center_y, lens_correction_amount);
-                    self.find_fov(&rect, ts, frame, &cp, &kv)
-                })
-                .collect()
+                let kv = (adaptive_zoom_center_x, adaptive_zoom_center_y, lens_correction_amount);
+                self.find_fov(&rect, ts, frame, &cp, &kv)
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            { timestamps.into_par_iter().map(compute_one).collect() }
+            #[cfg(target_arch = "wasm32")]
+            { timestamps.iter().map(compute_one).collect() }
         } else {
             let kv = (self.compute_params.adaptive_zoom_center_offset.0, self.compute_params.adaptive_zoom_center_offset.1, self.compute_params.lens_correction_amount);
-            timestamps.into_par_iter()
-                .map(|&(frame, ts)| self.find_fov(&rect, ts, frame, &cp, &kv))
-                .collect()
+            #[cfg(not(target_arch = "wasm32"))]
+            { timestamps.into_par_iter().map(|&(frame, ts)| self.find_fov(&rect, ts, frame, &cp, &kv)).collect() }
+            #[cfg(target_arch = "wasm32")]
+            { timestamps.iter().map(|&(frame, ts)| self.find_fov(&rect, ts, frame, &cp, &kv)).collect() }
         };
 
         if !ranges.is_empty() {

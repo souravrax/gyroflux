@@ -428,14 +428,21 @@ const MAX_IPM: usize = 60;
 /// a copy), and a thread waiting in a rayon join runs other jobs of its pool meanwhile - another recompute, which then
 /// waits for the lock this very thread holds
 pub(super) fn parallel_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(1).min(n / 32).max(1);
-    if threads <= 1 { return (0..n).map(&f).collect(); }
-    let chunk = n.div_ceil(threads);
-    let f = &f;
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads).map(|t| scope.spawn(move || ((t * chunk)..((t + 1) * chunk).min(n)).map(f).collect::<Vec<T>>())).collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
-    })
+    #[cfg(target_arch = "wasm32")]
+    {
+        return (0..n).map(&f).collect();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(1).min(n / 32).max(1);
+        if threads <= 1 { return (0..n).map(&f).collect(); }
+        let chunk = n.div_ceil(threads);
+        let f = &f;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads).map(|t| scope.spawn(move || ((t * chunk)..((t + 1) * chunk).min(n)).map(f).collect::<Vec<T>>())).collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        })
+    }
 }
 
 /// The smoothed path at the nodes `raw` (equally spaced, `st.h` apart from `st.t0_ms`), with the time constant `tau`
@@ -476,7 +483,7 @@ pub fn solve(raw: &[Quat64], tau: &[[f64; 3]], st: &Settings, constraints: Optio
         let mut cons = Vec::new();
         let mut worst = 0.0f64;
         if let Some(c) = constraints {
-            let t = std::time::Instant::now();
+            let t = crate::util::Instant::now();
             let a = intervals(&s);
             if outer == 0 {
                 // The view of no smoothing at all. A frame that misses the crop even so - a limit the lens can't meet,
@@ -553,7 +560,7 @@ pub fn solve(raw: &[Quat64], tau: &[[f64; 3]], st: &Settings, constraints: Optio
         // Most constraints are far from the crop's edge and can't bind: the inner problem starts with the near ones
         // only, and whatever its solution then violates of the others is added and it's solved again. The result is
         // that of all of them, at the cost of the few that matter
-        let t = std::time::Instant::now();
+        let t = crate::util::Instant::now();
         // Within reach is about twice as far as the last step went, never further than the trust radius
         let reach = radius.min(2.0 * last_step).max(NEAR_STEP);
         let g_norm = |c: &Active| (c.g[0] * c.g[0] + c.g[1] * c.g[1] + c.g[2] * c.g[2]).sqrt();

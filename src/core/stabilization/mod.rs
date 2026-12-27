@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright © 2021-2022 Adrian <adrian.eddy at gmail>
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
-use std::sync::{ mpsc, Arc };
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
+use std::sync::Arc;
 
 use crate::GyroflowCoreError;
 
@@ -48,8 +51,64 @@ impl From<&str> for Interpolation {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub mod stabilize_spirv_compat {
+    /// Matches `stabilize_spirv::DistortionModel` (`#[repr(i32)]`) exactly so `KernelParams`
+    /// has the same byte layout on `wasm32` as on native and in `wgpu_undistort.wgsl`.
+    #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(i32)]
+    pub enum DistortionModel {
+        None = 0,
+        #[default]
+        OpenCVFisheye = 1,
+        OpenCVStandard = 2,
+        Poly3 = 3,
+        Poly5 = 4,
+        PtLens = 5,
+        Insta360 = 6,
+        Insta360V6 = 7,
+        Sony = 8,
+        GenericPolynomial = 9,
+        GoPro = 10,
+        GoProSuperview = 11,
+        GoProHyperview = 12,
+        GoProWarp = 13,
+        DigitalStretch = 14,
+    }
+    impl DistortionModel {
+        pub fn from_name(id: &str) -> Self {
+            match id {
+                "none" => Self::None,
+                "opencv_fisheye" => Self::OpenCVFisheye,
+                "opencv_standard" => Self::OpenCVStandard,
+                "poly3" => Self::Poly3,
+                "poly5" => Self::Poly5,
+                "ptlens" => Self::PtLens,
+                "insta360" => Self::Insta360,
+                "insta360_v6" => Self::Insta360V6,
+                "sony" => Self::Sony,
+                "generic_polynomial" => Self::GenericPolynomial,
+                "gopro" => Self::GoPro,
+                "gopro_superview" => Self::GoProSuperview,
+                "gopro_hyperview" => Self::GoProHyperview,
+                "gopro_warp" => Self::GoProWarp,
+                "digital_stretch" => Self::DigitalStretch,
+                _ => Self::default(),
+            }
+        }
+    }
+}
+#[cfg(target_arch = "wasm32")]
+pub use stabilize_spirv_compat as stabilize_spirv;
+
+pub fn distortion_model_from_name(id: &str) -> stabilize_spirv::DistortionModel {
+    stabilize_spirv::DistortionModel::from_name(id)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 type WgpuCache = lru::LruCache<u32, wgpu::WgpuWrapper>;
 
+#[cfg(not(target_arch = "wasm32"))]
 lazy_static::lazy_static! {
     // Keep GPU destruction off Qt-owned render threads without creating a
     // Rust thread from a TLS destructor. `std::thread::spawn` is not valid
@@ -68,6 +127,7 @@ lazy_static::lazy_static! {
     };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn queue_wgpu_drop(cache: WgpuCache) {
     if let Err(err) = WGPU_DROP_QUEUE.send(cache) {
         // Never fall back to destroying Vulkan objects on the calling thread.
@@ -75,7 +135,9 @@ fn queue_wgpu_drop(cache: WgpuCache) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ThreadLocalWgpuCache(RefCell<WgpuCache>);
+#[cfg(not(target_arch = "wasm32"))]
 impl ThreadLocalWgpuCache {
     fn new() -> Self {
         // Ensure the worker is created while Rust's thread metadata is valid,
@@ -84,6 +146,7 @@ impl ThreadLocalWgpuCache {
         Self(RefCell::new(WgpuCache::new(std::num::NonZeroUsize::new(15).unwrap())))
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for ThreadLocalWgpuCache {
     fn drop(&mut self) {
         // Workaround for a Vulkan hang on device destroy (https://github.com/gfx-rs/wgpu/issues/4973)
@@ -95,6 +158,7 @@ impl Drop for ThreadLocalWgpuCache {
 lazy_static::lazy_static! {
     pub static ref GPU_LIST: parking_lot::RwLock<Vec<String>> = parking_lot::RwLock::new(Vec::new());
 }
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static CACHED_WGPU: ThreadLocalWgpuCache = ThreadLocalWgpuCache::new();
     #[cfg(feature = "use-opencl")]
@@ -106,6 +170,7 @@ thread_local! {
 /// Uses the same cross-thread-drop pattern as `ThreadLocalWgpuCache::drop` to
 /// avoid the Vulkan-on-destroy hang (gfx-rs/wgpu#4973).
 pub fn clear_gpu_cache_current_thread() {
+    #[cfg(not(target_arch = "wasm32"))]
     CACHED_WGPU.with(|x| {
         let inner = x.0.replace(WgpuCache::new(std::num::NonZeroUsize::new(15).unwrap()));
         queue_wgpu_drop(inner);
@@ -231,6 +296,7 @@ pub struct Stabilization {
     #[cfg(feature = "use-opencl")]
     cl: Option<opencl::OclWrapper>,
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub wgpu: Option<wgpu::WgpuWrapper>,
 
     pub initialized_backend: BackendType,
@@ -326,6 +392,7 @@ impl Stabilization {
         transform.kernel_params.pixel_value_limit = T::default_max_value().unwrap_or(f32::MAX);
         transform.kernel_params.max_pixel_value = T::default_max_value().unwrap_or(1.0);
         // If the pixel format gets converted to normalized 0-1 float in shader
+        #[cfg(not(target_arch = "wasm32"))]
         if self.initialized_backend.is_wgpu() && T::wgpu_format().map(|x| x.2).unwrap_or_default() {
             transform.kernel_params.pixel_value_limit = 1.0;
             transform.kernel_params.max_pixel_value = 1.0;
@@ -423,6 +490,10 @@ impl Stabilization {
     pub fn get_current_key(&self, buffers: &Buffers) -> String {
         let mut flags = self.get_kernel_flags(0, buffers);
         flags.set(KernelParamsFlags::FILL_WITH_BACKGROUND, false);
+        #[cfg(not(target_arch = "wasm32"))]
+        let thread_id = std::thread::current().id();
+        #[cfg(target_arch = "wasm32")]
+        let thread_id = 0u32;
         format!(
             "{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}",
             buffers.get_checksum(),
@@ -433,7 +504,7 @@ impl Stabilization {
             self.size,
             self.output_size,
             self.interpolation,
-            std::thread::current().id(),
+            thread_id,
         )
     }
     pub fn get_current_checksum(&self, buffers: &Buffers) -> u32 {
@@ -444,7 +515,8 @@ impl Stabilization {
         self.initialized_backend = BackendType::None;
         #[cfg(feature = "use-opencl")]
         { self.cl = None; }
-        self.wgpu = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.wgpu = None; }
 
         self.size = size;
         self.output_size = output_size;
@@ -471,6 +543,7 @@ impl Stabilization {
         if std::env::var("NO_OPENCL").unwrap_or_default().is_empty() {
             ret.extend(opencl::OclWrapper::list_devices().into_iter().map(|x| format!("[OpenCL] {x}")));
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if std::env::var("NO_WGPU").unwrap_or_default().is_empty() {
             ret.extend(wgpu::WgpuWrapper::list_devices().into_iter().map(|x| format!("[wgpu] {x}")));
         }
@@ -487,10 +560,12 @@ impl Stabilization {
         self.initialized_backend = BackendType::None;
         #[cfg(feature = "use-opencl")]
         { self.cl = None; }
-        self.wgpu = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.wgpu = None; }
 
         let hash = self.get_current_checksum(buffers);
         if i < 0 { // CPU
+            #[cfg(not(target_arch = "wasm32"))]
             CACHED_WGPU.with(|x| x.0.borrow_mut().clear());
             #[cfg(feature = "use-opencl")] {
                 CACHED_OPENCL.with(|x| x.borrow_mut().clear());
@@ -514,16 +589,19 @@ impl Stabilization {
                 }
             } else if name.starts_with("[wgpu]") {
                 self.initialized_backend = BackendType::None;
-                let first_ind = gpu_list.iter().enumerate().find(|(_, m)| m.starts_with("[wgpu]")).map(|(idx, _)| idx).unwrap_or(0);
-                let wgpu_ind = i - first_ind as isize;
-                if wgpu_ind >= 0 {
-                    match wgpu::WgpuWrapper::set_device(wgpu_ind as usize) {
-                        Some(_) => {
-                            self.next_backend = Some("wgpu");
-                            return true;
-                        },
-                        None => {
-                            log::error!("Failed to set wgpu device {}", name);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let first_ind = gpu_list.iter().enumerate().find(|(_, m)| m.starts_with("[wgpu]")).map(|(idx, _)| idx).unwrap_or(0);
+                    let wgpu_ind = i - first_ind as isize;
+                    if wgpu_ind >= 0 {
+                        match wgpu::WgpuWrapper::set_device(wgpu_ind as usize) {
+                            Some(_) => {
+                                self.next_backend = Some("wgpu");
+                                return true;
+                            },
+                            None => {
+                                log::error!("Failed to set wgpu device {}", name);
+                            }
                         }
                     }
                 }
@@ -558,7 +636,8 @@ impl Stabilization {
                     }));
                     match cl {
                         Ok(Ok(cl)) => {
-                            if self.share_wgpu_instances {
+                            #[cfg(not(target_arch = "wasm32"))]
+        if self.share_wgpu_instances {
                                 CACHED_OPENCL.with(|x| x.borrow_mut().put(hash, cl));
                             } else {
                                 self.cl = Some(cl);
@@ -570,7 +649,8 @@ impl Stabilization {
                         Ok(Err(e)) => {
                             next_backend = "";
                             log::error!("OpenCL error init_backends: {:?}", e);
-                            if self.share_wgpu_instances { CACHED_OPENCL.with(|x| x.borrow_mut().clear()) }
+                            #[cfg(not(target_arch = "wasm32"))]
+        if self.share_wgpu_instances { CACHED_OPENCL.with(|x| x.borrow_mut().clear()) }
                         },
                         Err(e) => {
                             next_backend = "";
@@ -581,17 +661,21 @@ impl Stabilization {
                             } else {
                                 log::error!("Failed to initialize OpenCL {:?}", e);
                             }
-                            if self.share_wgpu_instances { CACHED_OPENCL.with(|x| x.borrow_mut().clear()); }
+                            #[cfg(not(target_arch = "wasm32"))]
+        if self.share_wgpu_instances { CACHED_OPENCL.with(|x| x.borrow_mut().clear()); }
                         }
                     }
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             if self.initialized_backend.is_none() && T::wgpu_format().is_some() && next_backend != "opencl" && std::env::var("NO_WGPU").unwrap_or_default().is_empty() && wgpu::is_buffer_supported(buffers) {
                 if self.share_wgpu_instances && CACHED_WGPU.with(|x| x.0.borrow().contains(&hash)) {
-                    self.wgpu = None;
+                    #[cfg(not(target_arch = "wasm32"))]
+        { self.wgpu = None; }
                     self.initialized_backend = BackendType::Wgpu(hash);
                 } else {
-                    self.wgpu = None;
+                    #[cfg(not(target_arch = "wasm32"))]
+        { self.wgpu = None; }
                     let transform = self.get_frame_transform_at::<T>(timestamp_us, frame, buffers);
                     let params = transform.kernel_params;
                     let distortion_model = self.compute_params.distortion_model.clone();
@@ -601,7 +685,8 @@ impl Stabilization {
                     }));
                     match wgpu {
                         Ok(Ok(wgpu)) => {
-                            if self.share_wgpu_instances {
+                            #[cfg(not(target_arch = "wasm32"))]
+        if self.share_wgpu_instances {
                                 CACHED_WGPU.with(|x| x.0.borrow_mut().put(hash, wgpu));
                             } else {
                                 self.wgpu = Some(wgpu);
@@ -614,7 +699,8 @@ impl Stabilization {
                         },
                         Ok(Err(e)) => {
                             log::error!("Failed to initialize wgpu {:?}", e);
-                            if self.share_wgpu_instances { CACHED_WGPU.with(|x| x.0.borrow_mut().clear()) }
+                            #[cfg(not(target_arch = "wasm32"))]
+        if self.share_wgpu_instances { CACHED_WGPU.with(|x| x.0.borrow_mut().clear()) }
                         },
                         Err(e) => {
                             if let Some(s) = e.downcast_ref::<&str>() {
@@ -624,7 +710,8 @@ impl Stabilization {
                             } else {
                                 log::error!("Failed to initialize wgpu {:?}", e);
                             }
-                            if self.share_wgpu_instances { CACHED_WGPU.with(|x| x.0.borrow_mut().clear()); }
+                            #[cfg(not(target_arch = "wasm32"))]
+        if self.share_wgpu_instances { CACHED_WGPU.with(|x| x.0.borrow_mut().clear()); }
                         },
                     }
                 }
@@ -644,6 +731,7 @@ impl Stabilization {
             self.ensure_stab_data_at_timestamp::<T>(timestamp_us, frame, buffers, false);
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         if self.share_wgpu_instances {
             if wgpu::is_buffer_supported(buffers) && CACHED_WGPU.with(|x| !x.0.borrow().is_empty()) {
                 let hash = self.get_current_checksum(buffers);
@@ -712,7 +800,8 @@ impl Stabilization {
             // OpenCL path
             #[cfg(feature = "use-opencl")]
             if !matches!(self.initialized_backend, BackendType::Cpu(_)) && opencl::is_buffer_supported(buffers) {
-                if self.share_wgpu_instances {
+                #[cfg(not(target_arch = "wasm32"))]
+        if self.share_wgpu_instances {
                     let hash = self.get_current_checksum(buffers);
                     let has_cache = CACHED_OPENCL.with(|lru| lru.borrow().contains(&hash));
                     if has_cache {
@@ -742,8 +831,10 @@ impl Stabilization {
             }
 
             // wgpu path
+            #[cfg(not(target_arch = "wasm32"))]
             if !matches!(self.initialized_backend, BackendType::Cpu(_)) && wgpu::is_buffer_supported(buffers) {
-                if self.share_wgpu_instances {
+                #[cfg(not(target_arch = "wasm32"))]
+        if self.share_wgpu_instances {
                     let hash = self.get_current_checksum(buffers);
                     let has_any_cache = CACHED_WGPU.with(|x| !x.0.borrow().is_empty());
                     if has_any_cache {

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{ AtomicBool, AtomicU32, Ordering::SeqCst };
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::iter::{ ParallelIterator, IntoParallelRefIterator };
 
 use crate::gyro_source::{ Quat64, TimeQuat };
@@ -14,14 +15,22 @@ use crate::stabilization::ComputeParams;
 
 mod optical_flow; pub use optical_flow::*;
 mod estimate_pose; pub use estimate_pose::*;
-mod find_offset { pub mod rs_sync; pub mod essential_matrix; pub mod visual_features; pub mod bands; }
+mod find_offset { pub mod rs_sync; pub mod essential_matrix; pub mod visual_features; #[cfg(not(target_arch = "wasm32"))] pub mod bands; }
 
 use super::gyro_source::TimeIMU;
 
 pub mod optimsync;
 pub mod lens_delay;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod optical_motion;
+#[cfg(target_arch = "wasm32")]
+pub mod optical_motion {
+    #[derive(Clone, Default)]
+    pub struct PairKlt;
+}
+#[cfg(not(target_arch = "wasm32"))]
 mod autosync;
+#[cfg(not(target_arch = "wasm32"))]
 pub use autosync::{ AutosyncError, AutosyncProcess, AutosyncResult };
 use crate::util::MapClosest;
 
@@ -142,7 +151,7 @@ impl PoseEstimator {
         let results = self.sync_results.clone();
         let mut pose = EstimatePoseMethod::from(self.pose_method.load(SeqCst));
         pose.init(params);
-        frames_to_process.par_iter().for_each(move |(ts, next_ts)| {
+        let process_pair = |(ts, next_ts): &(i64, i64)| {
             {
                 let l = results.read();
                 if let Some(curr) = l.get(ts) {
@@ -180,7 +189,11 @@ impl PoseEstimator {
                     if next.of_method.can_cleanup() { next.of_method.cleanup(); }
                 }
             }
-        });
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        frames_to_process.par_iter().for_each(process_pair);
+        #[cfg(target_arch = "wasm32")]
+        frames_to_process.iter().for_each(process_pair);
         self.recalculate_gyro_data(fps, false);
     }
 

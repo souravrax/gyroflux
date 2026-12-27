@@ -191,7 +191,13 @@ impl Drop for FfmpegPathWrapper {
 
 fn url_to_pathbuf(mut url: &str) -> Result<PathBuf> {
     Ok(if url.contains("://") { // It's an url
-        url::Url::parse(url).map_err(|e| FilesystemError::InvalidUrl((url.into(), e)))?.to_file_path().map_err(|_| FilesystemError::NotAFile(url.into()))?
+        #[cfg(not(target_arch = "wasm32"))]
+        { url::Url::parse(url).map_err(|e| FilesystemError::InvalidUrl((url.into(), e)))?.to_file_path().map_err(|_| FilesystemError::NotAFile(url.into()))? }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let parsed = url::Url::parse(url).map_err(|e| FilesystemError::InvalidUrl((url.into(), e)))?;
+            PathBuf::from(urlencoding::decode(parsed.path()).map(|s| s.into_owned()).unwrap_or_else(|_| parsed.path().to_owned()))
+        }
     } else {
         if url.starts_with("//?/") { url = &url[4..]; } // Windows extended path
         Path::new(url).to_path_buf()
@@ -966,11 +972,18 @@ pub fn path_to_url(path: &str) -> String {
         if path.is_empty() { return Ok(String::new()) }
         if path.contains("://") { return Ok(path.to_owned()); } // Already an url
         if path.starts_with("//?/") { path = &path[4..]; } // Windows extended path
-        let mut ret = url::Url::from_file_path(&path).map_err(|_| FilesystemError::NotAFile(path.into()))?.to_string();
-        if (path.ends_with('/') || path.ends_with('\\')) && !ret.ends_with('/') {
-            ret.push('/');
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut ret = url::Url::from_file_path(&path).map_err(|_| FilesystemError::NotAFile(path.into()))?.to_string();
+            if (path.ends_with('/') || path.ends_with('\\')) && !ret.ends_with('/') {
+                ret.push('/');
+            }
+            Ok(ret)
         }
-        Ok(ret)
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(path.to_owned())
+        }
     }
     result!(inner(path), path)
 }

@@ -3,6 +3,25 @@
 
 use std::io::{ Result, Read, Seek };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use std::time::Instant;
+
+/// Monotonic timer stub for `wasm32-unknown-unknown`, where `std::time::Instant::now()` panics at runtime.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Instant;
+#[cfg(target_arch = "wasm32")]
+impl Instant {
+    #[inline] pub fn now() -> Self { Self }
+    #[inline] pub fn elapsed(&self) -> std::time::Duration { std::time::Duration::ZERO }
+    #[inline] pub fn duration_since(&self, _earlier: Self) -> std::time::Duration { std::time::Duration::ZERO }
+}
+#[cfg(target_arch = "wasm32")]
+impl std::ops::Sub for Instant {
+    type Output = std::time::Duration;
+    #[inline] fn sub(self, _rhs: Self) -> std::time::Duration { std::time::Duration::ZERO }
+}
+
 #[unsafe(no_mangle)]
 pub static NvOptimusEnablement: i32 = 1;
 #[unsafe(no_mangle)]

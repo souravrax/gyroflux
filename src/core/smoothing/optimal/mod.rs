@@ -212,7 +212,7 @@ impl SmoothingAlgorithm for Optimal {
 
     fn smooth_with_original(&self, quats: &TimeQuat, original: &TimeQuat, duration_ms: f64, compute_params: &ComputeParams) -> TimeQuat {
         if quats.len() < 2 || duration_ms <= 0.0 { return quats.clone(); }
-        let started = std::time::Instant::now();
+        let started = crate::util::Instant::now();
 
         let trim = self.trim_range_only && !compute_params.trim_ranges.is_empty();
         let quats = Smoothing::get_trimmed_quats(quats, self.trim_range_only, &compute_params.trim_ranges_motion_us());

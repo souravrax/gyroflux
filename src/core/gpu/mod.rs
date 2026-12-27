@@ -3,17 +3,22 @@
 
 #[cfg(feature = "use-opencl")]
 pub mod opencl;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod wgpu;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod wgpu_interop;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))] pub mod wgpu_interop_vulkan;
-#[cfg(any(target_os = "macos", target_os = "ios"))]      pub mod wgpu_interop_metal;
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "macos", target_os = "ios"))))] pub mod wgpu_interop_vulkan;
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "ios")))]      pub mod wgpu_interop_metal;
 #[cfg(target_os = "windows")]                            pub mod wgpu_interop_directx;
 #[cfg(any(target_os = "windows", target_os = "linux"))]  pub mod wgpu_interop_cuda;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cuda_exclusion;
 
 pub mod drawing;
-use std::hash::{ Hash, Hasher };
+#[cfg(not(target_arch = "wasm32"))]
+use std::hash::Hash;
+use std::hash::Hasher;
 
 #[derive(Debug, Default)]
 pub struct BufferDescription<'a> {
@@ -48,7 +53,7 @@ pub enum BufferSource<'a> {
         texture: u32, // GLuint
         context: *mut std::ffi::c_void, // OpenGL context pointer
     },
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "macos", target_os = "ios"))))]
     Vulkan {
         texture: u64,
         device: u64,
@@ -72,6 +77,7 @@ pub enum BufferSource<'a> {
     /// A texture of the caller's own wgpu device, which the rendering then runs on. Used directly (`TEXTURE_BINDING` as the
     /// input, `RENDER_ATTACHMENT` as the output, and exactly of the `size`), or with `texture_copy` copied (`COPY_SRC`,
     /// `COPY_DST`)
+    #[cfg(not(target_arch = "wasm32"))]
     WgpuTexture {
         texture: &'a ::wgpu::Texture,
         device: &'a ::wgpu::Device,
@@ -79,6 +85,7 @@ pub enum BufferSource<'a> {
     },
     /// A buffer of the caller's own wgpu device, always copied (`COPY_SRC` as the input, `COPY_DST` as the output). Its
     /// stride must be a multiple of `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`
+    #[cfg(not(target_arch = "wasm32"))]
     WgpuBuffer {
         buffer: &'a ::wgpu::Buffer,
         device: &'a ::wgpu::Device,
@@ -122,7 +129,7 @@ impl<'a> BufferDescription<'a> {
                 hasher.write_u64(*device as u64);
                 hasher.write_u64(*device_context as u64);
             },
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "macos", target_os = "ios"))))]
             BufferSource::Vulkan { texture, instance, device, physical_device } => {
                 if !self.texture_copy {
                     hasher.write_u64(*texture);
@@ -152,12 +159,14 @@ impl<'a> BufferDescription<'a> {
                 }
                 hasher.write_u64(*command_queue as u64);
             },
+            #[cfg(not(target_arch = "wasm32"))]
             BufferSource::WgpuTexture { texture, device, .. } => {
                 if !self.texture_copy {
                     texture.hash(&mut hasher);
                 }
                 device.hash(&mut hasher);
             },
+            #[cfg(not(target_arch = "wasm32"))]
             BufferSource::WgpuBuffer { device, .. } => {
                 device.hash(&mut hasher);
             },
@@ -195,6 +204,7 @@ pub fn initialize_contexts() -> Option<(String, String)> {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     if std::env::var("NO_WGPU").unwrap_or_default().is_empty() {
         let wgpu = std::panic::catch_unwind(|| {
             wgpu::WgpuWrapper::initialize_context()

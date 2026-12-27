@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright © 2021-2022 Adrian <adrian.eddy at gmail>
 
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::iter::{ ParallelIterator, IntoParallelIterator };
 use crate::{ stabilization, stabilization::ComputeParams };
 use std::sync::{ Arc, atomic::{ AtomicBool, Ordering::Relaxed } };
@@ -110,22 +111,22 @@ pub fn find_offsets<F: Fn(f64) + Sync>(estimator: &PoseEstimator, ranges: &[(i64
             // First search every 1 ms
             let max_rs = 1000.0 / fps;
             let steps = max_rs as isize;
-            let lowest = (-steps..steps)
-                .into_par_iter()
-                .map(|i| {
-                    (i as f64, calculate_distance(0.0, Some(i as f64)))
-                })
-                .reduce_with(find_min)
-                .and_then(|lowest| {
-                    // Then refine to 0.01 ms
-                    (0..200)
-                        .into_par_iter()
-                        .map(|i| {
-                            let rs = lowest.0 - 1.0 + (i as f64 * 0.01);
-                            (rs, calculate_distance(0.0, Some(rs)))
-                        })
-                        .reduce_with(find_min)
-                });
+            let eval_coarse = |i: isize| (i as f64, calculate_distance(0.0, Some(i as f64)));
+            #[cfg(not(target_arch = "wasm32"))]
+            let coarse = (-steps..steps).into_par_iter().map(eval_coarse).reduce_with(find_min);
+            #[cfg(target_arch = "wasm32")]
+            let coarse = (-steps..steps).map(eval_coarse).reduce(find_min);
+            let lowest = coarse.and_then(|lowest| {
+                // Then refine to 0.01 ms
+                let eval_fine = |i: usize| {
+                    let rs = lowest.0 - 1.0 + (i as f64 * 0.01);
+                    (rs, calculate_distance(0.0, Some(rs)))
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                { (0..200).into_par_iter().map(eval_fine).reduce_with(find_min) }
+                #[cfg(target_arch = "wasm32")]
+                { (0..200).map(eval_fine).reduce(find_min) }
+            });
             log::debug!("lowest: {:?}", &lowest);
             if let Some(lowest) = lowest {
                 final_offsets.push((0.0, lowest.0, lowest.1));
@@ -133,23 +134,25 @@ pub fn find_offsets<F: Fn(f64) + Sync>(estimator: &PoseEstimator, ranges: &[(i64
         } else {
             // First search every 1 ms
             let steps = sync_params.search_size as usize;
-            let lowest = (0..steps)
-                .into_par_iter()
-                .map(|i| {
-                    let offs = sync_params.initial_offset + (-(sync_params.search_size / 2.0) + (i as f64));
+            let eval_coarse = |i: usize| {
+                let offs = sync_params.initial_offset + (-(sync_params.search_size / 2.0) + (i as f64));
+                (offs, calculate_distance(offs, None))
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let coarse = (0..steps).into_par_iter().map(eval_coarse).reduce_with(find_min);
+            #[cfg(target_arch = "wasm32")]
+            let coarse = (0..steps).map(eval_coarse).reduce(find_min);
+            let lowest = coarse.and_then(|lowest| {
+                // Then refine to 0.01 ms
+                let eval_fine = |i: usize| {
+                    let offs = lowest.0 - 1.0 + (i as f64 * 0.01);
                     (offs, calculate_distance(offs, None))
-                })
-                .reduce_with(find_min)
-                .and_then(|lowest| {
-                    // Then refine to 0.01 ms
-                    (0..200)
-                        .into_par_iter()
-                        .map(|i| {
-                            let offs = lowest.0 - 1.0 + (i as f64 * 0.01);
-                            (offs, calculate_distance(offs, None))
-                        })
-                        .reduce_with(find_min)
-                });
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                { (0..200).into_par_iter().map(eval_fine).reduce_with(find_min) }
+                #[cfg(target_arch = "wasm32")]
+                { (0..200).map(eval_fine).reduce(find_min) }
+            });
 
             log::debug!("lowest: {:?}", &lowest);
             if let Some(lowest) = lowest {

@@ -21,6 +21,7 @@ use std::ops::Range;
 use nalgebra::{ UnitQuaternion, Vector3 };
 use super::TimeQuat;
 use crate::stabilization::{ ComputeParams, FrameTransform };
+#[cfg(not(target_arch = "wasm32"))]
 use crate::synchronization::optical_motion::{ self, OpticalMeasurements, solver::{ self, BandMeasurement } };
 
 /// What only the user can judge: nothing in the metadata says how far the motion data can be trusted
@@ -248,6 +249,7 @@ impl MeasuredParts {
     /// The part a band measured between two frames is of: the one both of whose frames' readouts have its time in it.
     /// `None` for a band no part's frames tell, or two parts' (a junction where the parts' sync differs), which no part's
     /// correction can take
+    #[cfg(not(target_arch = "wasm32"))]
     fn part_of(&self, band: &BandMeasurement) -> Option<usize> {
         let read_in = |spans: &[(f64, f64)], t: f64| spans.get(spans.partition_point(|s| s.0 <= t).wrapping_sub(1)).is_some_and(|s| t <= s.1);
         let mut parts = self.parts.iter().enumerate().filter(|(_, p)| read_in(&p.readouts, band.ta_us) && read_in(&p.readouts, band.tb_us)).map(|(r, _)| r);
@@ -262,6 +264,7 @@ impl MeasuredParts {
 /// own: its spline is fitted to the bands measured between its own frames (`MeasuredParts::part_of`), and applies to its
 /// own motion data. A part without enough of them measured has no correction, as the same frames trimmed on their own
 /// wouldn't have one
+#[cfg(not(target_arch = "wasm32"))]
 pub fn solve_parts(m: &OpticalMeasurements, settings: &OpticalCorrectionSettings, parts: &MeasuredParts) -> Result<OpticalCorrection, String> {
     let params = optical_motion::solver_params(settings, m.scaled_fps);
     let mut bands: Vec<Vec<BandMeasurement>> = vec![Vec::new(); parts.parts.len()];
@@ -281,12 +284,14 @@ pub fn solve_parts(m: &OpticalMeasurements, settings: &OpticalCorrectionSettings
 
 /// A spline fitted to band measurements (`solver::solve`), for `correction_of`: the timestamps (µs) of the motion data it's
 /// for (`None` for all of it), the spline, and the bands it was fitted to
+#[cfg(not(target_arch = "wasm32"))]
 pub type CorrectionFit<'a> = (Option<Range<i64>>, solver::Solution, &'a [BandMeasurement]);
 
 /// The correction made of splines fitted to the measurements `m` with `params` (`solver::solve`), each with the bands it
 /// was fitted to: one fitted to all of them, for all of the motion data (its timestamps `None`, `optical_motion::solve`),
 /// or one for each part of a video cut from recordings that has one, with the timestamps (µs) of the part's motion data
 /// (`solve_parts`). The one place a correction is put together, so the two can't come to differ in anything but that
+#[cfg(not(target_arch = "wasm32"))]
 pub fn correction_of(m: &OpticalMeasurements, settings: &OpticalCorrectionSettings, params: &solver::SolverParams, fits: Vec<CorrectionFit<'_>>) -> Result<OpticalCorrection, String> {
     let start_us = fits.first().ok_or_else(|| "Not enough of the image could be tracked".to_string())?.1.start_us;
     let (mut coeffs, mut parts, mut sum, mut count) = (Vec::new(), Vec::new(), 0.0, 0usize);

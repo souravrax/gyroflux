@@ -3,6 +3,7 @@
 
 use nalgebra::Matrix3;
 use super::{ ComputeParams, KernelParams };
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::iter::{ ParallelIterator, IntoParallelIterator };
 use crate::gyro_source::{ FileMetadata, Quat64 };
 use crate::keyframes::KeyframeType;
@@ -395,7 +396,7 @@ impl FrameTransform {
             Self::sensor_row(params, if rows > 1 { y as f64 } else { params.height as f64 / 2.0 }, crop_y, crop_h)
         };
 
-        let matrices = (0..rows).into_par_iter().map(|y| {
+        let row_to_matrix = |y: usize| {
             let quat_time = if frame_readout_time.abs() > 0.0 {
                 start_ts + row_readout_time * y as f64
             } else {
@@ -446,7 +447,11 @@ impl FrameTransform {
                 ox, oy,
                 bz, 0.0
             ]
-        }).collect::<Vec<[f32; 16]>>();
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let matrices = (0..rows).into_par_iter().map(row_to_matrix).collect::<Vec<[f32; 16]>>();
+        #[cfg(target_arch = "wasm32")]
+        let matrices = (0..rows).into_iter().map(row_to_matrix).collect::<Vec<[f32; 16]>>();
         drop(file_metadata);
         drop(gyro);
 

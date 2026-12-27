@@ -106,6 +106,7 @@ pub const COEFFS: [f32; 64+128+256 + 11*4 + 4] = [
 /// (packed arrays here, glam vectors there), so a transmute between them fails, or silently misreads, whenever they
 /// drift apart or the build picks up another revision of `stabilize_spirv` (it's built as a dylib, which cargo doesn't
 /// give a hashed file name, so builds of different revisions in one target dir replace each other's)
+#[cfg(not(target_arch = "wasm32"))]
 fn spirv_kernel_params(params: &KernelParams) -> stabilize_spirv::KernelParams {
     use stabilize_spirv::glam::{ Vec2, Vec4, IVec4 };
     let p = *params; // packed, the fields are read by value
@@ -166,6 +167,7 @@ fn spirv_kernel_params(params: &KernelParams) -> stabilize_spirv::KernelParams {
 }
 
 impl Stabilization {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn undistort_image_cpu_spirv<T: PixelType>(buffers: &mut Buffers, params: &KernelParams, distortion_model: &DistortionModel, digital_lens: Option<&DistortionModel>, matrices: &[[f32; 16]], drawing: &[u8]) -> bool {
         if let BufferSource::Cpu { buffer: input } = &mut buffers.input.data {
             if let BufferSource::Cpu { buffer: output } = &mut buffers.output.data {

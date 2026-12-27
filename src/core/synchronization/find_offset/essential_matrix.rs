@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright © 2021-2022 Adrian <adrian.eddy at gmail>
 
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::iter::{ ParallelIterator, IntoParallelIterator };
 use std::sync::{ Arc, atomic::{ AtomicBool, Ordering::Relaxed } };
 use std::collections::BTreeMap;
@@ -74,26 +75,28 @@ pub fn find_offsets<F: Fn(f64) + Sync>(estimator: &PoseEstimator, ranges: &[(i64
 
                 // First search every 1 ms
                 let steps = sync_params.search_size as usize * 2;
-                let lowest = (0..steps)
-                    .into_par_iter()
-                    .map(|i| {
-                        let offs = sync_params.initial_offset - sync_params.search_size + (i as f64);
+                let eval_coarse = |i: usize| {
+                    let offs = sync_params.initial_offset - sync_params.search_size + (i as f64);
+                    (offs, calculate_cost(offs, &of_item, &gyro_bintree))
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let coarse = (0..steps).into_par_iter().map(eval_coarse).reduce_with(find_min);
+                #[cfg(target_arch = "wasm32")]
+                let coarse = (0..steps).map(eval_coarse).reduce(find_min);
+                let lowest = coarse.and_then(|lowest| {
+                    // Then refine to 0.01 ms accuracy
+                    let search_size = 2.0; // ms
+                    let steps = (search_size * 100.0) as usize; // 100 times per ms
+                    let step = search_size / steps as f64;
+                    let eval_fine = |i: usize| {
+                        let offs = lowest.0 + (-search_size + (i as f64 * step));
                         (offs, calculate_cost(offs, &of_item, &gyro_bintree))
-                    })
-                    .reduce_with(find_min)
-                    .and_then(|lowest| {
-                        // Then refine to 0.01 ms accuracy
-                        let search_size = 2.0; // ms
-                        let steps = (search_size * 100.0) as usize; // 100 times per ms
-                        let step = search_size / steps as f64;
-                        (0..steps)
-                            .into_par_iter()
-                            .map(|i| {
-                                let offs = lowest.0 + (-search_size + (i as f64 * step));
-                                (offs, calculate_cost(offs, &of_item, &gyro_bintree))
-                            })
-                            .reduce_with(find_min)
-                    });
+                    };
+                    #[cfg(not(target_arch = "wasm32"))]
+                    { (0..steps).into_par_iter().map(eval_fine).reduce_with(find_min) }
+                    #[cfg(target_arch = "wasm32")]
+                    { (0..steps).map(eval_fine).reduce(find_min) }
+                });
 
                 if let Some(lowest) = lowest {
                     let middle_timestamp = (*from_ts as f64 + (to_ts - from_ts) as f64 / 2.0) / 1000.0;

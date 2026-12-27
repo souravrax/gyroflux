@@ -15,9 +15,13 @@
 
 use telemetry_parser::tags_impl::{ GroupedTagMap, GetWithType, GroupId, TagId };
 use telemetry_parser::util::SampleInfo;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::iter::{ ParallelIterator, IntoParallelIterator };
 use crate::gyro_source::BreathingFrame;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::gyro_source::per_frame::{ PerFrame, collect_table, par_collect_table, table };
+#[cfg(target_arch = "wasm32")]
+use crate::gyro_source::per_frame::{ PerFrame, collect_table, table };
 use std::ops::Range;
 
 /// What the table is, for its messages
@@ -372,7 +376,10 @@ pub fn compute(samples: &[SampleInfo], frames: &[Option<usize>], parts: &[Range<
 fn compute_frames(profile: &Profile, frames: &[Option<Frame>]) -> Vec<BreathingFrame> {
     // Every pass keeps a value per frame, in storage taken like the frames' (`per_frame::collect_table`): a pass the
     // memory can't hold drops the table, not the load
+    #[cfg(not(target_arch = "wasm32"))]
     let Some(analyses) = par_collect_table((0..frames.len()).into_par_iter().map(|f| frames[f].as_ref().map(|fr| analyze(profile, fr, frames, f)).unwrap_or_default()), WHAT) else { return Vec::new() };
+    #[cfg(target_arch = "wasm32")]
+    let Some(analyses) = collect_table((0..frames.len()).map(|f| frames[f].as_ref().map(|fr| analyze(profile, fr, frames, f)).unwrap_or_default()), WHAT) else { return Vec::new() };
 
     // Temporal pass: pick the source of each frame's value and let the offset decay with the motion.
     // (value, offset, per row): the frame's magnification, the carried offset, and whether the row table applies.

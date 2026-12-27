@@ -156,7 +156,10 @@ impl LensProfile {
 
     pub fn finalize(&mut self) {
         self.calibrator_version = env!("CARGO_PKG_VERSION").to_string();
-        self.date = time::OffsetDateTime::now_local().map(|v| v.date().to_string()).unwrap_or_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.date = time::OffsetDateTime::now_local().map(|v| v.date().to_string()).unwrap_or_default(); }
+        #[cfg(target_arch = "wasm32")]
+        { self.date = String::new(); }
         self.name = self.get_name();
     }
 

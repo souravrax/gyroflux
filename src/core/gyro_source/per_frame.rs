@@ -19,6 +19,7 @@
 //! (`hold_leading`), and a pass over a table's frames collects into storage taken the same way (`collect_table`)
 
 use std::ops::Range;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::iter::{ IndexedParallelIterator, ParallelExtend };
 
 /// The longest run of frames without metadata the frame numbers of a clip of unknown length can have, telemetry-parser's
@@ -124,6 +125,7 @@ pub fn collect_table<T>(values: impl ExactSizeIterator<Item = T>, what: &str) ->
 }
 
 /// `collect_table` of a pass computed in parallel
+#[cfg(not(target_arch = "wasm32"))]
 pub fn par_collect_table<T: Send>(values: impl IndexedParallelIterator<Item = T>, what: &str) -> Option<Vec<T>> {
     let mut out = table(values.len(), what)?;
     out.par_extend(values);

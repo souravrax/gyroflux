@@ -1312,6 +1312,10 @@ impl GyroSource {
         return &file_metadata.raw_imu;
     }
 
+    pub fn set_raw_imu_override(&mut self, imu: Vec<TimeIMU>) {
+        self.raw_imu = Arc::new(imu);
+    }
+
     pub fn set_offset(&mut self, timestamp_us: i64, offset_ms: f64) {
         if offset_ms.is_finite() && !offset_ms.is_nan() {
             match self.offsets.entry(timestamp_us) {
