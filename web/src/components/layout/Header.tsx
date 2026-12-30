@@ -2,8 +2,8 @@
 import { useEffect, useState } from 'react';
 import {
   ArrowCounterClockwise,
-  DownloadSimple,
   FolderOpen,
+  GithubLogo,
   Info,
   Moon,
   Sun,
@@ -15,10 +15,8 @@ export interface HeaderProps {
   hasVideo: boolean;
   onOpenFile: () => void;
   onReset: () => void;
-  onExport: () => void;
   onOpenAbout?: () => void;
   resetDisabled?: boolean;
-  exportDisabled?: boolean;
 }
 
 type Theme = 'light' | 'dark';
@@ -43,10 +41,8 @@ export function Header({
   hasVideo,
   onOpenFile,
   onReset,
-  onExport,
   onOpenAbout,
   resetDisabled = false,
-  exportDisabled = false,
 }: HeaderProps) {
   const [theme, setTheme] = useState<Theme>(readThemeFromDocument);
 
@@ -114,9 +110,59 @@ export function Header({
         <span className="select-none text-[13px] font-semibold leading-none tracking-[-0.02em] text-ink">
           Gyroflux
         </span>
+
+        <span className="mx-1 h-4 w-px shrink-0 bg-hairline" aria-hidden="true" />
+
+        <Tooltip content="Open video file" side="bottom">
+          <Button
+            variant="secondary"
+            size="sm"
+            className="px-2 text-[11.5px] sm:px-2.5"
+            onClick={onOpenFile}
+            aria-label="Open video file"
+          >
+            <FolderOpen size={13} aria-hidden="true" />
+            <span className="hidden sm:inline">Open</span>
+          </Button>
+        </Tooltip>
+
+        {hasVideo ? (
+          <Tooltip content="Reset workspace and remove clip" side="bottom">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="px-2 text-[11.5px]"
+              onClick={onReset}
+              disabled={resetDisabled}
+              aria-label="Reset workspace and remove clip"
+            >
+              <ArrowCounterClockwise size={13} aria-hidden="true" />
+              <span className="hidden sm:inline">Reset</span>
+            </Button>
+          </Tooltip>
+        ) : null}
       </div>
 
-      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+      <div className="ml-auto flex shrink-0 items-center gap-1">
+        <Tooltip content="GitHub repository" side="bottom">
+          <Button
+            variant="ghost"
+            size="sm"
+            iconOnly
+            nativeButton={false}
+            render={
+              <a
+                href="https://github.com/souravrax/gyroflux"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Gyroflux GitHub repository"
+              />
+            }
+          >
+            <GithubLogo size={14} aria-hidden="true" />
+          </Button>
+        </Tooltip>
+
         {onOpenAbout ? (
           <Tooltip content="About & GPL-3.0 license" side="bottom">
             <Button
@@ -144,47 +190,6 @@ export function Header({
             ) : (
               <Moon size={14} aria-hidden="true" />
             )}
-          </Button>
-        </Tooltip>
-
-        {hasVideo ? (
-          <Tooltip content="Reset workspace and remove clip" side="bottom">
-            <Button
-              variant="ghost"
-              size="sm"
-              className="px-2 text-[11.5px]"
-              onClick={onReset}
-              disabled={resetDisabled}
-              aria-label="Reset workspace and remove clip"
-            >
-              <ArrowCounterClockwise size={13} aria-hidden="true" />
-              <span className="hidden sm:inline">Reset</span>
-            </Button>
-          </Tooltip>
-        ) : null}
-
-        <Tooltip content="Open video file" side="bottom">
-          <Button
-            variant="secondary"
-            size="sm"
-            className="px-2 text-[11.5px] sm:px-2.5"
-            onClick={onOpenFile}
-            aria-label="Open video file"
-          >
-            <FolderOpen size={13} aria-hidden="true" />
-            <span className="hidden sm:inline">Open</span>
-          </Button>
-        </Tooltip>
-        <Tooltip content="Export settings" side="bottom">
-          <Button
-            variant="primary"
-            size="sm"
-            className="px-2.5 text-[11.5px] sm:px-3"
-            onClick={onExport}
-            disabled={!hasVideo || exportDisabled}
-          >
-            <DownloadSimple size={13} aria-hidden="true" />
-            <span>Export</span>
           </Button>
         </Tooltip>
       </div>

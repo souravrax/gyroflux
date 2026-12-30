@@ -23,11 +23,17 @@ export interface GyroTimelineProps {
   trimEndMs: number;
   onSeek: (timeMs: number) => void;
   onTrimChange: (startMs: number, endMs: number) => void;
+  selectedSpikeMs?: number | null;
+  onSelectSpike?: (timestampMs: number) => void;
+  showUnscrubbedGhost?: boolean;
 }
 
 type AxisKey = 'x' | 'y' | 'z';
+type QuatAxisKey = 'x' | 'y' | 'z' | 'w';
 type AxisVisibility = Record<AxisKey, boolean>;
+type QuatVisibility = Record<QuatAxisKey, boolean>;
 type TraceMode = 'smooth' | 'raw';
+type ChartViewMode = 'quat' | 'gyro';
 
 type DragState =
   | { kind: 'scrub'; pointerId: number }
@@ -49,17 +55,23 @@ const MIN_ZOOM = 1;
 const MAX_ZOOM = 20;
 const MIN_TRIM_GAP_MS = 100;
 const TRIM_HIT_PX = 10;
+const SPIKE_HIT_PX = 8;
+const SPIKE_HIT_Y_BAND_PX = 10;
+const SPIKE_SELECTED_TOLERANCE_MS = 20;
 const MAX_DPR = 3;
 
 const COLORS = {
-  x: '#C27878', // muted warm slate-rose — P / Pitch
-  y: '#6FA88B', // muted sage — R / Roll
-  z: '#7398B5', // muted steel — Y / Yaw
+  x: '#EF7D7D', // coral-red — X / Pitch
+  y: '#6DD58C', // mint-green — Y / Roll
+  z: '#76B7F0', // sky-blue — Z / Yaw
+  w: '#D4B46A', // warm-gold — W quaternion scalar
+  zoomFill: 'rgba(161, 161, 170, 0.14)',
+  zoomStroke: 'rgba(212, 212, 216, 0.36)',
   spike: '#D4A359', // muted amber — impulse glitch ticks
   playhead: '#E4E4E7',
 } as const;
 
-const AXES: ReadonlyArray<{
+const GYRO_AXES: ReadonlyArray<{
   key: AxisKey;
   code: string;
   label: string;
@@ -69,6 +81,42 @@ const AXES: ReadonlyArray<{
   { key: 'x', code: 'P', label: 'Pitch', color: COLORS.x },
   { key: 'y', code: 'R', label: 'Roll', color: COLORS.y },
 ];
+
+const QUAT_AXES: ReadonlyArray<{
+  key: QuatAxisKey;
+  code: string;
+  label: string;
+  color: string;
+}> = [
+  { key: 'x', code: 'X', label: 'Quat X', color: COLORS.x },
+  { key: 'y', code: 'Y', label: 'Quat Y', color: COLORS.y },
+  { key: 'z', code: 'Z', label: 'Quat Z', color: COLORS.z },
+  { key: 'w', code: 'W', label: 'Quat W', color: COLORS.w },
+];
+
+function computePercentileAbs(arrays: ReadonlyArray<Float32Array | undefined>, percentile: number): number {
+  let total = 0;
+  for (let a = 0; a < arrays.length; a++) {
+    const arr = arrays[a];
+    if (arr) total += arr.length;
+  }
+  if (total === 0) return 0;
+
+  const stride = Math.max(1, Math.floor(total / 4096));
+  const samples: number[] = [];
+  for (let a = 0; a < arrays.length; a++) {
+    const arr = arrays[a];
+    if (!arr) continue;
+    for (let i = 0; i < arr.length; i += stride) {
+      const v = arr[i];
+      if (Number.isFinite(v)) samples.push(Math.abs(v));
+    }
+  }
+  if (samples.length === 0) return 0;
+  samples.sort((lhs, rhs) => lhs - rhs);
+  const idx = Math.min(samples.length - 1, Math.max(0, Math.floor(samples.length * percentile)));
+  return samples[idx];
+}
 
 const UI_MONO = '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
@@ -135,15 +183,43 @@ const HEADER_BTN_BASE =
   'focus-visible:outline-none focus-visible:border-white/30';
 
 export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(function GyroTimeline(
-  { chartData, durationMs, trimStartMs, trimEndMs, onSeek, onTrimChange },
+  {
+    chartData,
+    durationMs,
+    trimStartMs,
+    trimEndMs,
+    onSeek,
+    onTrimChange,
+    selectedSpikeMs = null,
+    onSelectSpike,
+    showUnscrubbedGhost = false,
+  },
   ref
 ) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  const [viewMode, setViewMode] = useState<ChartViewMode>('quat');
   const [axisVis, setAxisVis] = useState<AxisVisibility>({ x: true, y: true, z: true });
+  const [quatVis, setQuatVis] = useState<QuatVisibility>({
+    x: true,
+    y: true,
+    z: true,
+    w: false,
+  });
+  const [showZoom, setShowZoom] = useState(true);
   const [mode, setMode] = useState<TraceMode>('smooth');
   const [zoom, setZoom] = useState(1);
+
+  const hasQuatData = Boolean(
+    chartData?.quatX &&
+      chartData.quatX.length > 0 &&
+      chartData.quatY &&
+      chartData.quatZ
+  );
+  const hasZoomData = Boolean(chartData?.zoomFov && chartData.zoomFov.length > 0);
+  const activeViewMode: ChartViewMode =
+    viewMode === 'quat' && hasQuatData ? 'quat' : 'gyro';
 
   const sizeRef = useRef({ w: 0, h: 0 });
   const playheadRef = useRef(0);
@@ -162,6 +238,8 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
   });
   const onSeekRef = useRef(onSeek);
   const onTrimChangeRef = useRef(onTrimChange);
+  const onSelectSpikeRef = useRef(onSelectSpike);
+  const chartDataRef = useRef(chartData);
 
   // Effective duration: fall back to last telemetry sample when no video duration yet.
   const effDuration = useMemo(() => {
@@ -173,30 +251,56 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
     return 0;
   }, [durationMs, chartData]);
 
-  // Shared amplitude scale for all visible axes (precomputed outside the draw loop).
-  const maxAbs = useMemo(() => {
-    if (!chartData) return 0;
+  // 99th-percentile gyro amplitude scale so rare impulse spikes don't crush normal motion.
+  const gyroScale = useMemo(() => {
+    if (!chartData) return 15;
+    const series: Array<Float32Array | undefined> = [];
+    if (axisVis.x) {
+      series.push(chartData.rawX, chartData.smoothX);
+    }
+    if (axisVis.y) {
+      series.push(chartData.rawY, chartData.smoothY);
+    }
+    if (axisVis.z) {
+      series.push(chartData.rawZ, chartData.smoothZ);
+    }
+    const p99 = computePercentileAbs(series, 0.99);
+    if (!Number.isFinite(p99) || p99 <= 1e-6) return 15;
+    return clamp(p99 * 1.15, 15, 1000);
+  }, [chartData, axisVis]);
+
+  // Auto-scaled quaternion amplitude (fills full vertical height up to [-1.08, +1.08]).
+  const quatScale = useMemo(() => {
+    if (!chartData || !hasQuatData) return 1.08;
     let m = 0;
-    const scan = (arr: Float32Array) => {
+    const scan = (arr?: Float32Array) => {
+      if (!arr) return;
       for (let i = 0; i < arr.length; i++) {
-        const a = Math.abs(arr[i]);
+        const v = arr[i];
+        if (!Number.isFinite(v)) continue;
+        const a = Math.abs(v);
         if (a > m) m = a;
       }
     };
-    if (axisVis.x) {
-      scan(chartData.rawX);
-      scan(chartData.smoothX);
+    if (quatVis.x) {
+      scan(chartData.quatX);
+      scan(chartData.smoothQuatX);
     }
-    if (axisVis.y) {
-      scan(chartData.rawY);
-      scan(chartData.smoothY);
+    if (quatVis.y) {
+      scan(chartData.quatY);
+      scan(chartData.smoothQuatY);
     }
-    if (axisVis.z) {
-      scan(chartData.rawZ);
-      scan(chartData.smoothZ);
+    if (quatVis.z) {
+      scan(chartData.quatZ);
+      scan(chartData.smoothQuatZ);
     }
-    return m;
-  }, [chartData, axisVis]);
+    if (quatVis.w) {
+      scan(chartData.quatW);
+      scan(chartData.smoothQuatW);
+    }
+    if (m <= 1e-4) return 1.08;
+    return clamp(m * 1.08, 0.2, 1.08);
+  }, [chartData, hasQuatData, quatVis]);
 
   const ensureScratch = useCallback((needCols: number, needPts: number): DrawScratch => {
     let s = scratchRef.current;
@@ -286,13 +390,19 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
 
     // ---- Curves ----
     const data = chartData;
-    const yScale = maxAbs > 1e-6 ? maxAbs : 1;
+    const isQuatMode = activeViewMode === 'quat' && hasQuatData;
+    const activeScale = isQuatMode ? quatScale : gyroScale;
+    const yScale = activeScale > 1e-6 ? activeScale : 1;
     const yFor = (v: number) => midY - (v / yScale) * halfY;
+    const yForGyro = (v: number) => midY - (v / (gyroScale > 1e-6 ? gyroScale : 1)) * halfY;
+    const hasVisibleAxes = isQuatMode
+      ? quatVis.x || quatVis.y || quatVis.z || quatVis.w
+      : axisVis.x || axisVis.y || axisVis.z;
     const hasCurves =
       data !== null &&
       data.timestampsMs.length > 1 &&
       hasDuration &&
-      (axisVis.x || axisVis.y || axisVis.z);
+      (hasVisibleAxes || (showZoom && hasZoomData));
 
     if (hasCurves && data) {
       const ts = data.timestampsMs;
@@ -313,8 +423,14 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
         const mins = scratch.mins;
         const maxs = scratch.maxs;
 
-        const strokeSeries = (arr: Float32Array, color: string, width: number, alpha: number) => {
-          if (alpha <= 0) return;
+        const strokeSeries = (
+          arr: Float32Array,
+          color: string,
+          width: number,
+          alpha: number,
+          mapY: (v: number) => number = yFor
+        ) => {
+          if (alpha <= 0 || arr.length < n) return;
           ctx.globalAlpha = alpha;
           ctx.strokeStyle = color;
           ctx.lineWidth = width;
@@ -331,7 +447,7 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
                 continue;
               }
               const x = PAD_LEFT + xs[k];
-              const y = yFor(v);
+              const y = mapY(v);
               if (!pen) {
                 ctx.moveTo(x, y);
                 pen = true;
@@ -364,8 +480,8 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
               const lo = mins[c];
               const hi = maxs[c];
               const x = PAD_LEFT + c + 0.5;
-              const yLo = yFor(lo);
-              const yHi = yFor(hi);
+              const yLo = mapY(lo);
+              const yHi = mapY(hi);
               if (!pen || Number.isNaN(prev)) {
                 ctx.moveTo(x, yLo);
                 if (hi !== lo) ctx.lineTo(x, yHi);
@@ -387,26 +503,137 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
           ctx.globalAlpha = 1;
         };
 
+        const drawZoomArea = (arr: Float32Array) => {
+          if (arr.length < n) return;
+          const zoomBandH = plotH * 0.7;
+          const yZoom = (v: number) => plotBottom - clamp(v, 0, 1) * zoomBandH;
+
+          ctx.save();
+          ctx.beginPath();
+          let firstX = NaN;
+          let lastX = NaN;
+
+          if (useDirect) {
+            for (let k = 0; k < count; k++) {
+              const v = arr[i0 + k];
+              if (!Number.isFinite(v)) continue;
+              const x = PAD_LEFT + xs[k];
+              const y = yZoom(v);
+              if (Number.isNaN(firstX)) {
+                firstX = x;
+                ctx.moveTo(x, y);
+              } else {
+                ctx.lineTo(x, y);
+              }
+              lastX = x;
+            }
+          } else {
+            counts.fill(0, 0, cols);
+            for (let k = 0; k < count; k++) {
+              const v = arr[i0 + k];
+              if (!Number.isFinite(v)) continue;
+              let c = Math.floor(xs[k]);
+              if (c < 0) c = 0;
+              else if (c >= cols) c = cols - 1;
+              if (counts[c] === 0) {
+                counts[c] = 1;
+                maxs[c] = v;
+              } else if (v > maxs[c]) {
+                maxs[c] = v;
+              }
+            }
+            for (let c = 0; c < cols; c++) {
+              if (counts[c] === 0) continue;
+              const x = PAD_LEFT + c + 0.5;
+              const y = yZoom(maxs[c]);
+              if (Number.isNaN(firstX)) {
+                firstX = x;
+                ctx.moveTo(x, y);
+              } else {
+                ctx.lineTo(x, y);
+              }
+              lastX = x;
+            }
+          }
+
+          if (!Number.isNaN(firstX) && !Number.isNaN(lastX)) {
+            ctx.strokeStyle = COLORS.zoomStroke;
+            ctx.lineWidth = 1;
+            ctx.lineJoin = 'round';
+            ctx.stroke();
+
+            ctx.lineTo(lastX, plotBottom);
+            ctx.lineTo(firstX, plotBottom);
+            ctx.closePath();
+            ctx.fillStyle = COLORS.zoomFill;
+            ctx.fill();
+          }
+          ctx.restore();
+        };
+
         ctx.save();
         ctx.beginPath();
         ctx.rect(PAD_LEFT, plotTop, plotW, plotH);
         ctx.clip();
 
-        const smoothMode = mode === 'smooth';
-        const rawWidth = smoothMode ? 1 : 1.5;
-        const rawAlpha = smoothMode ? 0.28 : 0.95;
-        const smoothWidth = smoothMode ? 1.5 : 1;
-        const smoothAlpha = smoothMode ? 0.95 : 0.22;
+        // Dynamic zoom translucent wave behind curves (bottom 70% of plot).
+        if (showZoom && data.zoomFov && data.zoomFov.length >= n) {
+          drawZoomArea(data.zoomFov);
+        }
 
-        // Raw traces first (faint ghost in Smoothed mode, emphasized in Raw mode).
-        if (axisVis.x) strokeSeries(data.rawX, COLORS.x, rawWidth, rawAlpha);
-        if (axisVis.y) strokeSeries(data.rawY, COLORS.y, rawWidth, rawAlpha);
-        if (axisVis.z) strokeSeries(data.rawZ, COLORS.z, rawWidth, rawAlpha);
+        // Unscrubbed ghost trace (dashed monochrome outline behind scrubbed curves).
+        if (showUnscrubbedGhost && data.unscrubbedX && data.unscrubbedX.length >= n) {
+          const ghostColor = isQuatMode ? 'rgba(161,161,170,0.22)' : 'rgba(161,161,170,0.34)';
+          ctx.setLineDash([3, 3]);
+          if ((isQuatMode ? quatVis.x : axisVis.x) && data.unscrubbedX.length >= n) {
+            strokeSeries(data.unscrubbedX, ghostColor, 1, 1, yForGyro);
+          }
+          if (
+            (isQuatMode ? quatVis.y : axisVis.y) &&
+            data.unscrubbedY &&
+            data.unscrubbedY.length >= n
+          ) {
+            strokeSeries(data.unscrubbedY, ghostColor, 1, 1, yForGyro);
+          }
+          if (
+            (isQuatMode ? quatVis.z : axisVis.z) &&
+            data.unscrubbedZ &&
+            data.unscrubbedZ.length >= n
+          ) {
+            strokeSeries(data.unscrubbedZ, ghostColor, 1, 1, yForGyro);
+          }
+          ctx.setLineDash([]);
+        }
 
-        // Smoothed traces on top.
-        if (axisVis.x) strokeSeries(data.smoothX, COLORS.x, smoothWidth, smoothAlpha);
-        if (axisVis.y) strokeSeries(data.smoothY, COLORS.y, smoothWidth, smoothAlpha);
-        if (axisVis.z) strokeSeries(data.smoothZ, COLORS.z, smoothWidth, smoothAlpha);
+        if (isQuatMode) {
+          // Raw quaternion traces underneath (thinner, translucent).
+          if (quatVis.x && data.quatX) strokeSeries(data.quatX, COLORS.x, 1.1, 0.42);
+          if (quatVis.y && data.quatY) strokeSeries(data.quatY, COLORS.y, 1.1, 0.42);
+          if (quatVis.z && data.quatZ) strokeSeries(data.quatZ, COLORS.z, 1.1, 0.42);
+          if (quatVis.w && data.quatW) strokeSeries(data.quatW, COLORS.w, 1.1, 0.42);
+
+          // Smoothed quaternion traces on top (crisp, opaque).
+          if (quatVis.x && data.smoothQuatX) strokeSeries(data.smoothQuatX, COLORS.x, 1.6, 0.95);
+          if (quatVis.y && data.smoothQuatY) strokeSeries(data.smoothQuatY, COLORS.y, 1.6, 0.95);
+          if (quatVis.z && data.smoothQuatZ) strokeSeries(data.smoothQuatZ, COLORS.z, 1.6, 0.95);
+          if (quatVis.w && data.smoothQuatW) strokeSeries(data.smoothQuatW, COLORS.w, 1.6, 0.95);
+        } else {
+          const smoothMode = mode === 'smooth';
+          const rawWidth = smoothMode ? 1 : 1.5;
+          const rawAlpha = smoothMode ? 0.28 : 0.95;
+          const smoothWidth = smoothMode ? 1.5 : 1;
+          const smoothAlpha = smoothMode ? 0.95 : 0.22;
+
+          // Raw gyro traces first.
+          if (axisVis.x) strokeSeries(data.rawX, COLORS.x, rawWidth, rawAlpha);
+          if (axisVis.y) strokeSeries(data.rawY, COLORS.y, rawWidth, rawAlpha);
+          if (axisVis.z) strokeSeries(data.rawZ, COLORS.z, rawWidth, rawAlpha);
+
+          // Smoothed gyro traces on top.
+          if (axisVis.x) strokeSeries(data.smoothX, COLORS.x, smoothWidth, smoothAlpha);
+          if (axisVis.y) strokeSeries(data.smoothY, COLORS.y, smoothWidth, smoothAlpha);
+          if (axisVis.z) strokeSeries(data.smoothZ, COLORS.z, smoothWidth, smoothAlpha);
+        }
 
         ctx.restore();
         ctx.lineCap = 'butt';
@@ -507,16 +734,18 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
         const x = snap(xRaw);
         const inTrim = t >= trimStart && t <= trimEnd;
         const a = inTrim ? 1 : 0.4;
+        const isSelected =
+          selectedSpikeMs != null && Math.abs(t - selectedSpikeMs) <= SPIKE_SELECTED_TOLERANCE_MS;
 
-        ctx.strokeStyle = COLORS.spike;
-        ctx.globalAlpha = a * 0.55;
-        ctx.lineWidth = 1;
+        ctx.strokeStyle = isSelected ? '#F4F4F6' : COLORS.spike;
+        ctx.globalAlpha = isSelected ? 0.85 : a * 0.55;
+        ctx.lineWidth = isSelected ? 1.5 : 1;
         ctx.beginPath();
         ctx.moveTo(x, plotTop);
         ctx.lineTo(x, plotBottom);
         ctx.stroke();
 
-        ctx.globalAlpha = a;
+        ctx.globalAlpha = isSelected ? 1 : a;
         ctx.fillStyle = COLORS.spike;
         ctx.beginPath();
         ctx.moveTo(x, diamondY - 3.5);
@@ -525,6 +754,15 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
         ctx.lineTo(x - 3, diamondY);
         ctx.closePath();
         ctx.fill();
+
+        if (isSelected) {
+          ctx.strokeStyle = '#F4F4F6';
+          ctx.lineWidth = 1.25;
+          ctx.globalAlpha = 0.95;
+          ctx.beginPath();
+          ctx.arc(x, diamondY, 6.5, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       }
       ctx.globalAlpha = 1;
     }
@@ -580,7 +818,23 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
         ctx.fillRect(Math.round(rawX) - 3, PAD_TOP - 8, 6, 2);
       }
     }
-  }, [axisVis, chartData, ensureScratch, maxAbs, mode, trimEndMs, trimStartMs]);
+  }, [
+    activeViewMode,
+    axisVis,
+    chartData,
+    ensureScratch,
+    gyroScale,
+    hasQuatData,
+    hasZoomData,
+    mode,
+    quatScale,
+    quatVis,
+    selectedSpikeMs,
+    showUnscrubbedGhost,
+    showZoom,
+    trimEndMs,
+    trimStartMs,
+  ]);
 
   drawRef.current = draw;
 
@@ -590,6 +844,8 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
     trimPropsRef.current = { start: trimStartMs, end: trimEndMs };
     onSeekRef.current = onSeek;
     onTrimChangeRef.current = onTrimChange;
+    onSelectSpikeRef.current = onSelectSpike;
+    chartDataRef.current = chartData;
   });
 
   // Redraw whenever anything that affects the static scene changes.
@@ -656,6 +912,10 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
     setAxisVis((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
+  const toggleQuatAxis = (key: QuatAxisKey) => {
+    setQuatVis((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
   // ---------------------------------------------------------------------------
   // Geometry helpers for pointer / wheel interactions (read refs, never state)
   // ---------------------------------------------------------------------------
@@ -691,11 +951,37 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
     [getGeometry]
   );
 
-  const getLocalX = useCallback((clientX: number): number => {
+  const getLocalCoords = useCallback((clientX: number, clientY: number): { x: number; y: number } => {
     const canvas = canvasRef.current;
-    if (!canvas) return 0;
-    return clientX - canvas.getBoundingClientRect().left;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    return { x: clientX - rect.left, y: clientY - rect.top };
   }, []);
+
+  const hitSpike = useCallback(
+    (x: number, y: number): number | null => {
+      const spikes = chartDataRef.current?.spikeTimestampsMs;
+      if (!spikes || spikes.length === 0) return null;
+      const diamondY = PAD_TOP - 4;
+      if (Math.abs(y - diamondY) > SPIKE_HIT_Y_BAND_PX) return null;
+      const g = getGeometry();
+      if (g.dur <= 0 || g.plotW <= 0) return null;
+      let bestTs: number | null = null;
+      let bestDist = SPIKE_HIT_PX + 0.001;
+      for (let i = 0; i < spikes.length; i++) {
+        const t = spikes[i];
+        if (t < g.start || t > g.end) continue;
+        const sx = PAD_LEFT + ((t - g.start) / g.span) * g.plotW;
+        const d = Math.abs(x - sx);
+        if (d <= SPIKE_HIT_PX && d < bestDist) {
+          bestDist = d;
+          bestTs = t;
+        }
+      }
+      return bestTs;
+    },
+    [getGeometry]
+  );
 
   // ---------------------------------------------------------------------------
   // Pointer interactions (all via Pointer Capture)
@@ -705,7 +991,7 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
     if (!canvas) return;
     const g = getGeometry();
     if (g.dur <= 0) return;
-    const x = getLocalX(e.clientX);
+    const { x, y } = getLocalCoords(e.clientX, e.clientY);
 
     // Middle-click drag pans horizontally when zoomed.
     if (e.button === 1) {
@@ -725,10 +1011,10 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
     if (e.button !== 0) return;
 
     e.preventDefault();
-    canvas.setPointerCapture(e.pointerId);
 
     const hit = hitTrim(x);
     if (hit) {
+      canvas.setPointerCapture(e.pointerId);
       const active = dragTrimRef.current ?? trimPropsRef.current;
       dragTrimRef.current = {
         start: clamp(active.start, 0, g.dur),
@@ -740,6 +1026,16 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
       return;
     }
 
+    const spikeHit = hitSpike(x, y);
+    if (spikeHit !== null) {
+      playheadRef.current = spikeHit;
+      scheduleDraw();
+      onSelectSpikeRef.current?.(spikeHit);
+      onSeekRef.current(spikeHit);
+      return;
+    }
+
+    canvas.setPointerCapture(e.pointerId);
     const t = clamp(g.start + ((x - PAD_LEFT) / g.plotW) * g.span, 0, g.dur);
     dragRef.current = { kind: 'scrub', pointerId: e.pointerId };
     playheadRef.current = t;
@@ -751,10 +1047,14 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
     const canvas = canvasRef.current;
     if (!canvas) return;
     const drag = dragRef.current;
-    const x = getLocalX(e.clientX);
+    const { x, y } = getLocalCoords(e.clientX, e.clientY);
 
     if (!drag) {
-      canvas.style.cursor = hitTrim(x) ? 'ew-resize' : 'crosshair';
+      canvas.style.cursor = hitTrim(x)
+        ? 'ew-resize'
+        : hitSpike(x, y) !== null
+          ? 'pointer'
+          : 'crosshair';
       return;
     }
     if (drag.pointerId !== e.pointerId) return;
@@ -825,8 +1125,12 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
       scheduleDraw();
     }
     if (canvas) {
-      const x = getLocalX(e.clientX);
-      canvas.style.cursor = hitTrim(x) ? 'ew-resize' : 'crosshair';
+      const { x, y } = getLocalCoords(e.clientX, e.clientY);
+      canvas.style.cursor = hitTrim(x)
+        ? 'ew-resize'
+        : hitSpike(x, y) !== null
+          ? 'pointer'
+          : 'crosshair';
     }
   };
 
@@ -902,31 +1206,39 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
     <div className="flex h-full min-h-[132px] w-full select-none flex-col overflow-hidden bg-[#131317]">
       {/* 28px minimal header strip */}
       <div className="flex h-[28px] shrink-0 items-center gap-1.5 overflow-hidden border-b border-white/[0.06] bg-[#131317] px-2.5 font-mono text-[10px] text-neutral-400">
-        {/* Axis visibility toggles */}
-        <div className="flex shrink-0 items-center gap-0.5" role="group" aria-label="Axis visibility">
-          {AXES.map((axis) => {
-            const visible = axisVis[axis.key];
+        {/* QUAT / GYRO chart mode toggle */}
+        <div
+          role="group"
+          aria-label="Chart view mode"
+          className="flex shrink-0 items-center gap-0.5 rounded-[6px] border border-white/[0.08] bg-black/40 p-0.5"
+        >
+          {(['quat', 'gyro'] as const).map((vm) => {
+            const active = activeViewMode === vm;
+            const disabled = vm === 'quat' && !hasQuatData;
             return (
               <button
-                key={axis.key}
+                key={vm}
                 type="button"
-                onClick={() => toggleAxis(axis.key)}
-                aria-pressed={visible}
-                aria-label={`Toggle ${axis.code} ${axis.label} trace`}
-                title={`${axis.code} · ${axis.label}`}
+                disabled={disabled}
+                onClick={() => setViewMode(vm)}
+                aria-pressed={active}
+                title={
+                  vm === 'quat'
+                    ? hasQuatData
+                      ? 'Orientation quaternions (raw & smoothed)'
+                      : 'Quaternion data unavailable'
+                    : 'Angular velocity gyro traces'
+                }
                 className={cx(
-                  HEADER_BTN_BASE,
-                  visible
-                    ? 'border-white/[0.10] bg-white/[0.07] text-neutral-200'
-                    : 'border-transparent text-neutral-600 hover:text-neutral-400'
+                  'inline-flex h-[18px] items-center justify-center rounded-[4px] border px-1.5 font-mono text-[10px] leading-none uppercase tracking-[0.06em]',
+                  'transition-[transform,background-color,border-color,color,opacity] duration-150 active:scale-[0.975]',
+                  'focus-visible:outline-none focus-visible:border-white/30 disabled:cursor-not-allowed disabled:opacity-35',
+                  active
+                    ? 'border-white/[0.08] bg-white/[0.10] text-neutral-100'
+                    : 'border-transparent text-neutral-500 hover:text-neutral-300'
                 )}
               >
-                <span
-                  aria-hidden="true"
-                  className="h-[2px] w-2 rounded-full"
-                  style={{ backgroundColor: axis.color, opacity: visible ? 1 : 0.35 }}
-                />
-                <span className="font-medium tracking-[0.06em]">{axis.code}</span>
+                {vm === 'quat' ? 'QUAT' : 'GYRO'}
               </button>
             );
           })}
@@ -934,35 +1246,125 @@ export const GyroTimeline = forwardRef<GyroTimelineHandle, GyroTimelineProps>(fu
 
         <span aria-hidden="true" className="h-3 w-px shrink-0 bg-white/[0.08]" />
 
-        {/* Raw / Smoothed trace mode toggle */}
-        <div
-          role="group"
-          aria-label="Trace emphasis"
-          className="flex shrink-0 items-center gap-0.5 rounded-[6px] border border-white/[0.08] bg-black/40 p-0.5"
+        {/* Axis visibility toggles */}
+        {activeViewMode === 'quat' ? (
+          <div className="flex shrink-0 items-center gap-0.5" role="group" aria-label="Quaternion axis visibility">
+            {QUAT_AXES.map((axis) => {
+              const visible = quatVis[axis.key];
+              return (
+                <button
+                  key={axis.key}
+                  type="button"
+                  onClick={() => toggleQuatAxis(axis.key)}
+                  aria-pressed={visible}
+                  aria-label={`Toggle ${axis.label} trace`}
+                  title={axis.label}
+                  className={cx(
+                    HEADER_BTN_BASE,
+                    visible
+                      ? 'border-white/[0.10] bg-white/[0.07] text-neutral-200'
+                      : 'border-transparent text-neutral-600 hover:text-neutral-400'
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="h-[2px] w-2 rounded-full"
+                    style={{ backgroundColor: axis.color, opacity: visible ? 1 : 0.35 }}
+                  />
+                  <span className="font-medium tracking-[0.06em]">{axis.code}</span>
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="flex shrink-0 items-center gap-0.5" role="group" aria-label="Axis visibility">
+            {GYRO_AXES.map((axis) => {
+              const visible = axisVis[axis.key];
+              return (
+                <button
+                  key={axis.key}
+                  type="button"
+                  onClick={() => toggleAxis(axis.key)}
+                  aria-pressed={visible}
+                  aria-label={`Toggle ${axis.code} ${axis.label} trace`}
+                  title={`${axis.code} · ${axis.label}`}
+                  className={cx(
+                    HEADER_BTN_BASE,
+                    visible
+                      ? 'border-white/[0.10] bg-white/[0.07] text-neutral-200'
+                      : 'border-transparent text-neutral-600 hover:text-neutral-400'
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="h-[2px] w-2 rounded-full"
+                    style={{ backgroundColor: axis.color, opacity: visible ? 1 : 0.35 }}
+                  />
+                  <span className="font-medium tracking-[0.06em]">{axis.code}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <span aria-hidden="true" className="h-3 w-px shrink-0 bg-white/[0.08]" />
+
+        {/* Raw / Smoothed trace mode toggle (GYRO mode) */}
+        {activeViewMode === 'gyro' && (
+          <>
+            <div
+              role="group"
+              aria-label="Trace emphasis"
+              className="flex shrink-0 items-center gap-0.5 rounded-[6px] border border-white/[0.08] bg-black/40 p-0.5"
+            >
+              {(['raw', 'smooth'] as const).map((m) => {
+                const active = mode === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setMode(m)}
+                    aria-pressed={active}
+                    title={m === 'raw' ? 'Emphasize raw gyro traces' : 'Emphasize smoothed gyro traces'}
+                    className={cx(
+                      'inline-flex h-[18px] items-center justify-center rounded-[4px] border px-1.5 font-mono text-[10px] leading-none uppercase tracking-[0.06em]',
+                      'transition-[transform,background-color,border-color,color,opacity] duration-150 active:scale-[0.975]',
+                      'focus-visible:outline-none focus-visible:border-white/30',
+                      active
+                        ? 'border-white/[0.08] bg-white/[0.10] text-neutral-100'
+                        : 'border-transparent text-neutral-500 hover:text-neutral-300'
+                    )}
+                  >
+                    {m === 'raw' ? 'Raw' : 'Smoothed'}
+                  </button>
+                );
+              })}
+            </div>
+            <span aria-hidden="true" className="h-3 w-px shrink-0 bg-white/[0.08]" />
+          </>
+        )}
+
+        {/* Dynamic zoom curve toggle */}
+        <button
+          type="button"
+          onClick={() => setShowZoom((prev) => !prev)}
+          aria-pressed={showZoom}
+          aria-label="Toggle zooming curve"
+          title="Zooming"
+          className={cx(
+            HEADER_BTN_BASE,
+            showZoom
+              ? 'border-white/[0.10] bg-white/[0.07] text-neutral-200'
+              : 'border-transparent text-neutral-600 hover:text-neutral-400'
+          )}
         >
-          {(['raw', 'smooth'] as const).map((m) => {
-            const active = mode === m;
-            return (
-              <button
-                key={m}
-                type="button"
-                onClick={() => setMode(m)}
-                aria-pressed={active}
-                title={m === 'raw' ? 'Emphasize raw gyro traces' : 'Emphasize smoothed gyro traces'}
-                className={cx(
-                  'inline-flex h-[18px] items-center justify-center rounded-[4px] border px-1.5 font-mono text-[10px] leading-none uppercase tracking-[0.06em]',
-                  'transition-[transform,background-color,border-color,color,opacity] duration-150 active:scale-[0.975]',
-                  'focus-visible:outline-none focus-visible:border-white/30',
-                  active
-                    ? 'border-white/[0.08] bg-white/[0.10] text-neutral-100'
-                    : 'border-transparent text-neutral-500 hover:text-neutral-300'
-                )}
-              >
-                {m === 'raw' ? 'Raw' : 'Smoothed'}
-              </button>
-            );
-          })}
-        </div>
+          <span
+            aria-hidden="true"
+            className="h-[2px] w-2 rounded-full bg-neutral-400"
+            style={{ opacity: showZoom ? 0.9 : 0.3 }}
+          />
+          <span className="font-medium uppercase tracking-[0.06em]">Zoom</span>
+        </button>
 
         {/* Zoom reset (only when zoomed) */}
         {zoomed && (

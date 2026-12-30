@@ -12,6 +12,9 @@ import {
 import type {
   IntegrationMethod,
   LensProfileSummary,
+  O4Diagnostics,
+  OpticalCorrectionInfo,
+  OpticalCorrectionProgress,
   OutputProjection,
   StabilizationParams,
   VideoSummary,
@@ -27,6 +30,11 @@ import {
 } from '@/ui';
 import type { SegmentedOption, SelectOption } from '@/ui';
 import { LensCombobox } from '../controls/LensCombobox';
+import {
+  ImpulseGlitchControls,
+  formatGlitchStatusHint,
+} from './ImpulseGlitchControls';
+import { OpticalCorrectionControls } from './OpticalCorrectionControls';
 import {
   formatBytes,
   formatFps,
@@ -47,6 +55,22 @@ export interface LeftInspectorProps {
   exportingProject?: boolean;
   onLoadCustomLensJson?: (file: File) => void;
   onClearLensProfile?: () => void;
+  o4Diagnostics?: O4Diagnostics | null;
+  selectedSpikeMs?: number | null;
+  showUnscrubbedGhost?: boolean;
+  onToggleUnscrubbedGhost?: (show: boolean) => void;
+  onSeekToSpike?: (timestampMs: number) => void;
+  opticalInfo?: OpticalCorrectionInfo | null;
+  opticalAnalyzing?: boolean;
+  opticalProgress?: OpticalCorrectionProgress | null;
+  opticalStrength?: number;
+  opticalPerFrame?: boolean;
+  onStartOpticalCorrection?: () => void;
+  onCancelOpticalCorrection?: () => void;
+  onToggleOpticalEnabled?: (enabled: boolean) => void;
+  onChangeOpticalStrength?: (strength: number) => void;
+  onChangeOpticalPerFrame?: (perFrame: boolean) => void;
+  onClearOpticalCorrection?: () => void;
   focusSection?: { id: string; seq: number } | null;
   className?: string;
 }
@@ -191,6 +215,22 @@ export function LeftInspector({
   externalGyroName = null,
   onLoadCustomLensJson,
   onClearLensProfile,
+  o4Diagnostics = null,
+  selectedSpikeMs = null,
+  showUnscrubbedGhost = true,
+  onToggleUnscrubbedGhost,
+  onSeekToSpike,
+  opticalInfo = null,
+  opticalAnalyzing = false,
+  opticalProgress = null,
+  opticalStrength = 0.5,
+  opticalPerFrame = false,
+  onStartOpticalCorrection,
+  onCancelOpticalCorrection,
+  onToggleOpticalEnabled,
+  onChangeOpticalStrength,
+  onChangeOpticalPerFrame,
+  onClearOpticalCorrection,
   focusSection = null,
   className,
 }: LeftInspectorProps) {
@@ -213,6 +253,12 @@ export function LeftInspector({
         ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     });
   }, [focusSection]);
+
+  const glitchStatusHint = formatGlitchStatusHint(
+    o4Diagnostics,
+    video,
+    params.o4GyroScrubEnabled
+  );
 
   const handleGyroFile = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -479,13 +525,49 @@ export function LeftInspector({
               />
             ) : null}
 
-            <Switch
-              label="Impulse glitch filter"
-              checked={params.o4GyroScrubEnabled}
-              onCheckedChange={(o4GyroScrubEnabled) =>
-                onParamsChange({ o4GyroScrubEnabled })
-              }
+            <div className="flex flex-col gap-1.5">
+              <Switch
+                label="Impulse glitch filter"
+                checked={params.o4GyroScrubEnabled}
+                onCheckedChange={(o4GyroScrubEnabled) =>
+                  onParamsChange({ o4GyroScrubEnabled })
+                }
+                disabled={disabled}
+              />
+              {glitchStatusHint ? (
+                <span className="gf-mono text-[10px] leading-snug tabular-nums text-ink-3">
+                  {glitchStatusHint}
+                </span>
+              ) : null}
+              {params.o4GyroScrubEnabled ? (
+                <ImpulseGlitchControls
+                  disabled={disabled}
+                  diagnostics={o4Diagnostics}
+                  params={params}
+                  onParamsChange={onParamsChange}
+                  selectedSpikeMs={selectedSpikeMs}
+                  onSeekToSpike={onSeekToSpike ?? (() => {})}
+                  showUnscrubbedGhost={showUnscrubbedGhost}
+                  onToggleUnscrubbedGhost={onToggleUnscrubbedGhost ?? (() => {})}
+                />
+              ) : null}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-2.5 border-t border-hairline pt-2.5">
+            <OpticalCorrectionControls
               disabled={disabled}
+              info={opticalInfo}
+              analyzing={opticalAnalyzing}
+              progress={opticalProgress}
+              strength={opticalStrength}
+              perFrame={opticalPerFrame}
+              onStartAnalyze={onStartOpticalCorrection ?? (() => {})}
+              onCancelAnalyze={onCancelOpticalCorrection ?? (() => {})}
+              onToggleEnabled={onToggleOpticalEnabled ?? (() => {})}
+              onChangeStrength={onChangeOpticalStrength ?? (() => {})}
+              onChangePerFrame={onChangeOpticalPerFrame ?? (() => {})}
+              onClear={onClearOpticalCorrection ?? (() => {})}
             />
           </div>
 

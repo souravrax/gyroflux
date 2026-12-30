@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
-import {
-  Aperture,
-  ArrowsClockwise,
-  CubeFocus,
-  Faders,
-  FilmSlate,
-  Waveform,
-} from '@phosphor-icons/react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
   DEFAULT_EXPORT_OPTIONS,
   DEFAULT_STABILIZATION_PARAMS,
@@ -16,7 +8,11 @@ import {
   type ExportProgress,
   type FrameUniformPacket,
   type GyroChartData,
+  type GyroEngineApi,
   type LensProfileSummary,
+  type O4Diagnostics,
+  type OpticalCorrectionInfo,
+  type OpticalCorrectionProgress,
   type PlaybackState,
   type PreviewResolution,
   type StabilizationParams,
@@ -40,14 +36,15 @@ import {
   probeVideoFile,
   runBrowserAutoSync,
 } from './media';
+import { runBrowserOpticalCorrection } from './media/opticalDecoder';
 import { WorkerGyroEngine, buildSampleGcsvFile } from './worker';
-import { AppShell, EmptyDropState, Header, type SidebarRailItem } from './components/layout';
+import { AppShell, EmptyDropState, Header, type InspectorTab } from './components/layout';
 import {
   AboutDialog,
-  ExportDialog,
   LeftInspector,
   RightInspector,
 } from './components/panels';
+import { ExportPanel } from './components/panels/ExportPanel';
 import { ToastStack, type ToastItem } from './components/controls';
 import { VideoViewport } from './components/viewport';
 import { TransportBar, type TransportBarHandle } from './components/timeline';
@@ -93,6 +90,27 @@ function loadPersistedExportOptions(): ExportOptions {
 interface PendingFrame {
   video: HTMLVideoElement;
   timeMs: number;
+  frame: VideoFrame | null;
+}
+
+function captureVideoFrame(video: HTMLVideoElement): VideoFrame | null {
+  if (typeof VideoFrame === 'undefined' || video.readyState < 2 || video.videoWidth <= 0) {
+    return null;
+  }
+  try {
+    return new VideoFrame(video);
+  } catch {
+    return null;
+  }
+}
+
+function closeVideoFrame(frame: VideoFrame | null | undefined): void {
+  if (!frame) return;
+  try {
+    frame.close();
+  } catch {
+    /* ignore already-closed frames */
+  }
 }
 
 function toErrorMessage(error: unknown, fallback: string): string {
@@ -182,10 +200,12 @@ export default function App() {
   const [chartData, setChartData] = useState<GyroChartData | null>(null);
   const [selectedLens, setSelectedLens] = useState<LensProfileSummary | null>(null);
   const [externalGyroName, setExternalGyroName] = useState<string | null>(null);
-  const [leftOpen, setLeftOpen] = useState(true);
-  const [rightOpen, setRightOpen] = useState(true);
-  const [focusSection, setFocusSection] = useState<{ id: string; seq: number } | null>(null);
-  const focusSeqRef = useRef(0);
+  const [o4Diagnostics, setO4Diagnostics] = useState<O4Diagnostics | null>(null);
+  const [selectedSpikeMs, setSelectedSpikeMs] = useState<number | null>(null);
+  const [showUnscrubbedGhost, setShowUnscrubbedGhost] = useState(true);
+  const [activeTab, setActiveTab] = useState<InspectorTab>('properties');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
   const [bypass, setBypass] = useState(false);
   const [holdBypass, setHoldBypass] = useState(false);
   const [splitRatio, setSplitRatio] = useState<number | null>(null);
@@ -196,7 +216,6 @@ export default function App() {
   const [sampleLoading, setSampleLoading] = useState(false);
   const [exportingProject, setExportingProject] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [exportOpen, setExportOpen] = useState(false);
   const [exportOptions, setExportOptions] = useState<ExportOptions>(() =>
     loadPersistedExportOptions()
   );
@@ -210,6 +229,11 @@ export default function App() {
   }));
   const [syncing, setSyncing] = useState(false);
   const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null);
+  const [opticalInfo, setOpticalInfo] = useState<OpticalCorrectionInfo | null>(null);
+  const [opticalAnalyzing, setOpticalAnalyzing] = useState(false);
+  const [opticalProgress, setOpticalProgress] = useState<OpticalCorrectionProgress | null>(null);
+  const [opticalStrength, setOpticalStrength] = useState(0.5);
+  const [opticalPerFrame, setOpticalPerFrame] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
 
   // ---------------------------------------------------------------------------
@@ -246,11 +270,23 @@ export default function App() {
   const appliedLensIdRef = useRef<string | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
   const syncAbortRef = useRef<AbortController | null>(null);
+  const opticalAbortRef = useRef<AbortController | null>(null);
+  const opticalRefitTimerRef = useRef<number | null>(null);
+  const opticalInfoRef = useRef<OpticalCorrectionInfo | null>(null);
+  const opticalStrengthRef = useRef(0.5);
+  const opticalPerFrameRef = useRef(false);
+  const opticalAnalyzingRef = useRef(false);
   const lastDropRef = useRef<{ key: string; at: number } | null>(null);
   const toastIdRef = useRef(0);
   const sampleLoadingRef = useRef(false);
+  const lastO4ParamSigRef = useRef<string>('');
   const schedulePreviewRef = useRef<
-    (videoEl: HTMLVideoElement, timeMs: number, countFps: boolean) => void
+    (
+      videoEl: HTMLVideoElement,
+      timeMs: number,
+      countFps: boolean,
+      existingFrame?: VideoFrame | null
+    ) => void
   >(() => {});
 
   // Latest-value mirrors for stable callbacks.
@@ -261,6 +297,10 @@ export default function App() {
   splitRatioRef.current = splitRatio;
   showSafeAreaRef.current = showSafeArea;
   previewResolutionRef.current = previewResolution;
+  opticalInfoRef.current = opticalInfo;
+  opticalStrengthRef.current = opticalStrength;
+  opticalPerFrameRef.current = opticalPerFrame;
+  opticalAnalyzingRef.current = opticalAnalyzing;
 
   const pushToast = useCallback(
     (message: string, tone: 'default' | 'error' = 'default', durationMs = 4200) => {
@@ -272,6 +312,32 @@ export default function App() {
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((toast) => toast.id !== id));
+  }, []);
+
+  const refreshO4Diagnostics = useCallback(async (): Promise<void> => {
+    const engine = engineRef.current as GyroEngineApi | null;
+    if (!engine?.getO4Diagnostics) return;
+    try {
+      const diag = await engine.getO4Diagnostics();
+      if (!disposedRef.current && engineRef.current === engine) {
+        setO4Diagnostics(diag ?? null);
+      }
+    } catch (diagError) {
+      console.warn('[gyroflux] getO4Diagnostics failed:', diagError);
+    }
+  }, []);
+
+  const refreshOpticalInfo = useCallback(async (): Promise<void> => {
+    const engine = engineRef.current as GyroEngineApi | null;
+    if (!engine?.getOpticalCorrectionInfo) return;
+    try {
+      const info = await engine.getOpticalCorrectionInfo();
+      if (!disposedRef.current && engineRef.current === engine) {
+        setOpticalInfo(info ?? null);
+      }
+    } catch (opticalError) {
+      console.warn('[gyroflux] getOpticalCorrectionInfo failed:', opticalError);
+    }
   }, []);
 
   // Imperative 12 Hz YouTube-style ambient glow sampler (zero React state, silky temporal blend)
@@ -316,7 +382,12 @@ export default function App() {
   // Imperative 60 fps preview pipeline (zero React state, coalesced worker RPCs)
   // ---------------------------------------------------------------------------
   const schedulePreviewRender = useCallback(
-    (videoEl: HTMLVideoElement, timeMs: number, countFps: boolean): void => {
+    (
+      videoEl: HTMLVideoElement,
+      timeMs: number,
+      countFps: boolean,
+      existingFrame: VideoFrame | null = null
+    ): void => {
       const safeTime = Number.isFinite(timeMs) ? Math.max(0, timeMs) : 0;
       lastTimeMsRef.current = safeTime;
       timelineRef.current?.setPlayheadMs(safeTime);
@@ -337,8 +408,11 @@ export default function App() {
         }
       }
 
+      const lockedFrame = existingFrame ?? captureVideoFrame(videoEl);
+
       if (inFlightRef.current) {
-        pendingFrameRef.current = { video: videoEl, timeMs: safeTime };
+        closeVideoFrame(pendingFrameRef.current?.frame);
+        pendingFrameRef.current = { video: videoEl, timeMs: safeTime, frame: lockedFrame };
         return;
       }
       inFlightRef.current = true;
@@ -387,7 +461,7 @@ export default function App() {
           );
 
           latestUniformsRef.current = uniforms;
-          gpu.renderPreviewFrame(videoEl, uniforms, {
+          gpu.renderPreviewFrame(lockedFrame ?? videoEl, uniforms, {
             splitRatio: splitRatioRef.current,
             showSafeArea: showSafeAreaRef.current || paramsRef.current.fovOverview,
             bypass: bypassRef.current || holdBypassRef.current,
@@ -397,11 +471,16 @@ export default function App() {
             console.warn('[gyroflux] Preview frame render failed:', renderError);
           }
         } finally {
+          closeVideoFrame(lockedFrame);
           inFlightRef.current = false;
           const pending = pendingFrameRef.current;
           pendingFrameRef.current = null;
-          if (pending && !disposedRef.current) {
-            schedulePreviewRef.current(pending.video, pending.timeMs, false);
+          if (pending) {
+            if (!disposedRef.current) {
+              schedulePreviewRef.current(pending.video, pending.timeMs, false, pending.frame);
+            } else {
+              closeVideoFrame(pending.frame);
+            }
           }
         }
       })();
@@ -509,11 +588,17 @@ export default function App() {
       disposedRef.current = true;
       uniformEpochRef.current += 1;
       inFlightRef.current = false;
+      closeVideoFrame(pendingFrameRef.current?.frame);
       pendingFrameRef.current = null;
       canvasObserverRef.current?.disconnect();
       canvasObserverRef.current = null;
       exportAbortRef.current?.abort();
       syncAbortRef.current?.abort();
+      opticalAbortRef.current?.abort();
+      if (opticalRefitTimerRef.current !== null) {
+        window.clearTimeout(opticalRefitTimerRef.current);
+        opticalRefitTimerRef.current = null;
+      }
       if (playerRef.current === player) playerRef.current = null;
       if (gpuRef.current === gpu) gpuRef.current = null;
       if (engineRef.current === engine) engineRef.current = null;
@@ -539,12 +624,21 @@ export default function App() {
     paramsRef.current = params;
     const engine = engineRef.current;
     if (!engine || !videoRef.current) return;
+    const o4ParamSig = `${params.o4GyroScrubEnabled}|${params.o4ScrubSensitivity}|${params.o4RemoveTail}|${params.o4ExcludedSpikesMs.join(',')}|${params.integrationMethod}`;
+    const o4Changed = lastO4ParamSigRef.current !== o4ParamSig;
+    lastO4ParamSigRef.current = o4ParamSig;
     let cancelled = false;
     void engine
       .updateParams(params)
       .then((result) => {
         if (cancelled || disposedRef.current) return;
         setChartData(result.chart);
+        if (o4Changed) {
+          void refreshO4Diagnostics();
+        }
+        if (opticalInfoRef.current?.hasCorrection) {
+          void refreshOpticalInfo();
+        }
         const videoEl = playerRef.current?.videoElement;
         if (videoEl && videoEl.videoWidth > 0) {
           schedulePreviewRender(videoEl, lastTimeMsRef.current, false);
@@ -557,7 +651,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [params, schedulePreviewRender]);
+  }, [params, refreshO4Diagnostics, refreshOpticalInfo, schedulePreviewRender]);
 
   // Lens selection updates + paused frame refresh.
   useEffect(() => {
@@ -572,6 +666,10 @@ export default function App() {
       .then(() => {
         if (cancelled || disposedRef.current) return;
         appliedLensIdRef.current = identifier;
+        void refreshO4Diagnostics();
+        if (opticalInfoRef.current?.hasCorrection) {
+          void refreshOpticalInfo();
+        }
         const videoEl = playerRef.current?.videoElement;
         if (videoEl && videoEl.videoWidth > 0) {
           schedulePreviewRender(videoEl, lastTimeMsRef.current, false);
@@ -585,7 +683,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedLens, pushToast, schedulePreviewRender]);
+  }, [selectedLens, pushToast, refreshO4Diagnostics, refreshOpticalInfo, schedulePreviewRender]);
 
   // Window resizes invalidate the preview canvas backing size.
   useEffect(() => {
@@ -729,6 +827,15 @@ export default function App() {
 
       const seq = ++openSeqRef.current;
       setError(null);
+      opticalAbortRef.current?.abort();
+      opticalAbortRef.current = null;
+      if (opticalRefitTimerRef.current !== null) {
+        window.clearTimeout(opticalRefitTimerRef.current);
+        opticalRefitTimerRef.current = null;
+      }
+      setOpticalAnalyzing(false);
+      setOpticalProgress(null);
+      setOpticalInfo(null);
       let playerTouched = false;
 
       try {
@@ -751,12 +858,33 @@ export default function App() {
         if (seq !== openSeqRef.current) return null;
         const summary: VideoSummary = { ...loadedSummary, hasAudio: probed.hasAudio };
 
-        const update = await engine.updateParams(paramsRef.current);
+        const syncedParams: StabilizationParams = {
+          ...paramsRef.current,
+          ...(typeof summary.frameReadoutTimeMs === 'number' &&
+          Number.isFinite(summary.frameReadoutTimeMs)
+            ? { frameReadoutTimeMs: summary.frameReadoutTimeMs }
+            : {}),
+          ...(summary.frameReadoutDirection
+            ? { frameReadoutDirection: summary.frameReadoutDirection }
+            : {}),
+          ...(summary.integrationMethod
+            ? { integrationMethod: summary.integrationMethod }
+            : {}),
+        };
+        paramsRef.current = syncedParams;
+        setParams(syncedParams);
+
+        const update = await engine.updateParams(syncedParams);
         if (seq !== openSeqRef.current) return null;
         setChartData(update.chart);
 
-        let matchedLens: LensProfileSummary | null = null;
-        if (summary.cameraModel && summary.cameraModel.trim().length > 0) {
+        let matchedLens: LensProfileSummary | null = summary.activeLensProfile ?? null;
+        if (
+          !matchedLens &&
+          !summary.hasEmbeddedLens &&
+          summary.cameraModel &&
+          summary.cameraModel.trim().length > 0
+        ) {
           try {
             const matches = await engine.searchLensProfiles(summary.cameraModel);
             if (seq !== openSeqRef.current) return null;
@@ -776,7 +904,10 @@ export default function App() {
         setSelectedLens(matchedLens);
         activeFileRef.current = file;
         setExternalGyroName(null);
+        setSelectedSpikeMs(null);
         setVideo(summary);
+        void refreshO4Diagnostics();
+        void refreshOpticalInfo();
         setExportOptions((prev) => {
           const durationSec = (summary.durationMs || probed.durationMs) / 1000;
           const estimatedMbps =
@@ -801,6 +932,7 @@ export default function App() {
         ambientSeededRef.current = false;
         lastAmbientMsRef.current = 0;
         uniformEpochRef.current += 1;
+        closeVideoFrame(pendingFrameRef.current?.frame);
         pendingFrameRef.current = null;
         latestUniformsRef.current = null;
         timelineRef.current?.setPlayheadMs(0);
@@ -832,12 +964,16 @@ export default function App() {
           setChartData(null);
           setSelectedLens(null);
           setExternalGyroName(null);
+          setO4Diagnostics(null);
+          setSelectedSpikeMs(null);
+          setOpticalInfo(null);
+          setOpticalProgress(null);
         }
         pushToast(message, 'error', 6500);
         return null;
       }
     },
-    [pushToast, schedulePreviewRender]
+    [pushToast, refreshO4Diagnostics, refreshOpticalInfo, schedulePreviewRender]
   );
 
   const handleLoadExternalGyro = useCallback(
@@ -868,6 +1004,13 @@ export default function App() {
               }
             : prev
         );
+        setSelectedSpikeMs(null);
+        if (opticalRefitTimerRef.current !== null) {
+          window.clearTimeout(opticalRefitTimerRef.current);
+          opticalRefitTimerRef.current = null;
+        }
+        void refreshO4Diagnostics();
+        void refreshOpticalInfo();
         const videoEl = playerRef.current?.videoElement;
         if (videoEl && videoEl.videoWidth > 0) {
           schedulePreviewRender(videoEl, lastTimeMsRef.current, false);
@@ -879,7 +1022,7 @@ export default function App() {
         pushToast(message, 'error', 6500);
       }
     },
-    [pushToast, schedulePreviewRender]
+    [pushToast, refreshO4Diagnostics, refreshOpticalInfo, schedulePreviewRender]
   );
 
   const handleLoadSample = useCallback(async (): Promise<void> => {
@@ -924,6 +1067,7 @@ export default function App() {
             }
           : prev
       );
+      void refreshO4Diagnostics();
 
       const videoEl = playerRef.current?.videoElement;
       if (videoEl && videoEl.videoWidth > 0) {
@@ -944,7 +1088,7 @@ export default function App() {
       sampleLoadingRef.current = false;
       setSampleLoading(false);
     }
-  }, [handleOpenVideoFile, pushToast, schedulePreviewRender]);
+  }, [handleOpenVideoFile, pushToast, refreshO4Diagnostics, schedulePreviewRender]);
 
   const routeFile = useCallback(
     (file: File): void => {
@@ -1015,6 +1159,7 @@ export default function App() {
         }
         appliedLensIdRef.current = summary.identifier;
         setSelectedLens(summary);
+        void refreshO4Diagnostics();
         refreshPausedPreview();
         pushToast(`Loaded lens profile: ${summary.displayName || file.name}`);
       } catch (lensError) {
@@ -1025,7 +1170,7 @@ export default function App() {
         );
       }
     },
-    [pushToast, refreshPausedPreview]
+    [pushToast, refreshO4Diagnostics, refreshPausedPreview]
   );
 
   const handleClearLensProfile = useCallback(async (): Promise<void> => {
@@ -1035,6 +1180,7 @@ export default function App() {
       await engine.clearLensProfile();
       appliedLensIdRef.current = null;
       setSelectedLens(null);
+      void refreshO4Diagnostics();
       refreshPausedPreview();
       pushToast('Lens profile cleared');
     } catch (clearError) {
@@ -1044,7 +1190,7 @@ export default function App() {
         6000
       );
     }
-  }, [pushToast, refreshPausedPreview]);
+  }, [pushToast, refreshO4Diagnostics, refreshPausedPreview]);
 
   const handleSearchLens = useCallback(
     async (query: string): Promise<LensProfileSummary[]> => {
@@ -1197,6 +1343,9 @@ export default function App() {
       );
       if (disposedRef.current) return;
       setChartData(result.chart);
+      if (opticalInfoRef.current?.hasCorrection) {
+        void refreshOpticalInfo();
+      }
       refreshPausedPreview();
       if (result.points.length > 0) {
         const avgOffset =
@@ -1232,7 +1381,219 @@ export default function App() {
       if (syncAbortRef.current === controller) syncAbortRef.current = null;
       setSyncing(false);
     }
-  }, [exportOptions.trimEndMs, exportOptions.trimStartMs, pushToast, refreshPausedPreview, syncSettings, syncing]);
+  }, [exportOptions.trimEndMs, exportOptions.trimStartMs, pushToast, refreshOpticalInfo, refreshPausedPreview, syncSettings, syncing]);
+
+  // ---------------------------------------------------------------------------
+  // Optical correction workflow (WebCodecs + WebGPU tracker -> Rust WASM B-spline)
+  // ---------------------------------------------------------------------------
+  const handleCancelOpticalCorrection = useCallback((): void => {
+    opticalAbortRef.current?.abort();
+  }, []);
+
+  const handleStartOpticalCorrection = useCallback(async (): Promise<void> => {
+    if (opticalAnalyzingRef.current) return;
+    const file = activeFileRef.current;
+    const engine = engineRef.current as GyroEngineApi | null;
+    const currentVideo = videoRef.current;
+    if (!file || !engine || !currentVideo) {
+      pushToast('Load a video before running optical correction.', 'error');
+      return;
+    }
+
+    if (opticalRefitTimerRef.current !== null) {
+      window.clearTimeout(opticalRefitTimerRef.current);
+      opticalRefitTimerRef.current = null;
+    }
+
+    const controller = new AbortController();
+    opticalAbortRef.current = controller;
+    setOpticalAnalyzing(true);
+    setOpticalProgress({
+      stage: 'decoding',
+      percent: 0,
+      framesProcessed: 0,
+      totalFrames: currentVideo.frameCount || 0,
+      fps: 0,
+      message: 'Preparing optical correction…',
+    });
+
+    try {
+      const trimStart = exportOptions.trimStartMs;
+      const trimEnd =
+        exportOptions.trimEndMs > 0 ? exportOptions.trimEndMs : currentVideo.durationMs;
+      const result = await runBrowserOpticalCorrection(
+        file,
+        trimStart,
+        trimEnd,
+        opticalStrengthRef.current,
+        opticalPerFrameRef.current,
+        engine,
+        (progress: OpticalCorrectionProgress) => {
+          if (!disposedRef.current) setOpticalProgress(progress);
+        },
+        controller.signal
+      );
+      if (disposedRef.current) return;
+      setOpticalInfo(result.info);
+      setOpticalProgress(null);
+      setChartData(result.chart);
+      refreshPausedPreview();
+      pushToast(`Optical correction applied (${result.info.rmsDeg.toFixed(2)}° RMS)`);
+    } catch (opticalError) {
+      const isAbort =
+        controller.signal.aborted ||
+        (opticalError instanceof Error && opticalError.name === 'AbortError');
+      if (isAbort) {
+        setOpticalProgress(null);
+        pushToast('Optical correction cancelled');
+      } else {
+        const message = toErrorMessage(opticalError, 'Optical correction failed.');
+        setOpticalProgress({
+          stage: 'error',
+          percent: 0,
+          framesProcessed: 0,
+          totalFrames: 0,
+          fps: 0,
+          message,
+        });
+        pushToast(message, 'error', 6500);
+      }
+    } finally {
+      if (opticalAbortRef.current === controller) opticalAbortRef.current = null;
+      setOpticalAnalyzing(false);
+    }
+  }, [exportOptions.trimEndMs, exportOptions.trimStartMs, pushToast, refreshPausedPreview]);
+
+  const handleToggleOpticalEnabled = useCallback(
+    async (enabled: boolean): Promise<void> => {
+      const engine = engineRef.current as GyroEngineApi | null;
+      if (!engine?.updateOpticalCorrection) return;
+      if (opticalRefitTimerRef.current !== null) {
+        window.clearTimeout(opticalRefitTimerRef.current);
+        opticalRefitTimerRef.current = null;
+      }
+      setOpticalInfo((prev) =>
+        prev ? { ...prev, enabled, applied: enabled && prev.hasCorrection } : prev
+      );
+      try {
+        const result = await engine.updateOpticalCorrection(
+          enabled,
+          opticalStrengthRef.current,
+          opticalPerFrameRef.current
+        );
+        if (disposedRef.current || engineRef.current !== engine) return;
+        setOpticalInfo(result.info);
+        setChartData(result.chart);
+        refreshPausedPreview();
+      } catch (toggleError) {
+        if (!disposedRef.current) {
+          void refreshOpticalInfo();
+          pushToast(
+            toErrorMessage(toggleError, 'Failed to toggle optical correction.'),
+            'error',
+            5000
+          );
+        }
+      }
+    },
+    [pushToast, refreshOpticalInfo, refreshPausedPreview]
+  );
+
+  const handleChangeOpticalStrength = useCallback(
+    (strength: number): void => {
+      const clamped = Math.max(0, Math.min(1, Number.isFinite(strength) ? strength : 0.5));
+      opticalStrengthRef.current = clamped;
+      setOpticalStrength(clamped);
+
+      if (opticalRefitTimerRef.current !== null) {
+        window.clearTimeout(opticalRefitTimerRef.current);
+        opticalRefitTimerRef.current = null;
+      }
+      if (!opticalInfoRef.current?.hasCorrection) return;
+
+      opticalRefitTimerRef.current = window.setTimeout(() => {
+        opticalRefitTimerRef.current = null;
+        const engine = engineRef.current as GyroEngineApi | null;
+        if (!engine?.updateOpticalCorrection || !opticalInfoRef.current?.hasCorrection) return;
+        void engine
+          .updateOpticalCorrection(true, clamped, opticalPerFrameRef.current)
+          .then((result) => {
+            if (disposedRef.current || engineRef.current !== engine) return;
+            setOpticalInfo(result.info);
+            setChartData(result.chart);
+            refreshPausedPreview();
+          })
+          .catch((refitError) => {
+            if (!disposedRef.current) {
+              console.warn('[gyroflux] updateOpticalCorrection (strength) failed:', refitError);
+              pushToast(
+                toErrorMessage(refitError, 'Failed to update optical correction strength.'),
+                'error',
+                5000
+              );
+            }
+          });
+      }, 150);
+    },
+    [pushToast, refreshPausedPreview]
+  );
+
+  const handleChangeOpticalPerFrame = useCallback(
+    async (perFrame: boolean): Promise<void> => {
+      opticalPerFrameRef.current = perFrame;
+      setOpticalPerFrame(perFrame);
+      if (opticalRefitTimerRef.current !== null) {
+        window.clearTimeout(opticalRefitTimerRef.current);
+        opticalRefitTimerRef.current = null;
+      }
+      const engine = engineRef.current as GyroEngineApi | null;
+      if (!engine?.updateOpticalCorrection || !opticalInfoRef.current?.hasCorrection) return;
+      try {
+        const result = await engine.updateOpticalCorrection(
+          true,
+          opticalStrengthRef.current,
+          perFrame
+        );
+        if (disposedRef.current || engineRef.current !== engine) return;
+        setOpticalInfo(result.info);
+        setChartData(result.chart);
+        refreshPausedPreview();
+      } catch (modeError) {
+        if (!disposedRef.current) {
+          pushToast(
+            toErrorMessage(modeError, 'Failed to update optical correction mode.'),
+            'error',
+            5000
+          );
+        }
+      }
+    },
+    [pushToast, refreshPausedPreview]
+  );
+
+  const handleClearOpticalCorrection = useCallback(async (): Promise<void> => {
+    const engine = engineRef.current as GyroEngineApi | null;
+    if (!engine?.clearOpticalCorrection) return;
+    if (opticalRefitTimerRef.current !== null) {
+      window.clearTimeout(opticalRefitTimerRef.current);
+      opticalRefitTimerRef.current = null;
+    }
+    try {
+      const result = await engine.clearOpticalCorrection();
+      if (disposedRef.current || engineRef.current !== engine) return;
+      setOpticalInfo(result.info);
+      setOpticalProgress(null);
+      setChartData(result.chart);
+      refreshPausedPreview();
+      pushToast('Optical correction cleared');
+    } catch (clearError) {
+      pushToast(
+        toErrorMessage(clearError, 'Failed to clear optical correction.'),
+        'error',
+        5000
+      );
+    }
+  }, [pushToast, refreshPausedPreview]);
 
   const handleClearSyncPoints = useCallback(async (): Promise<void> => {
     const engine = engineRef.current;
@@ -1339,6 +1700,19 @@ export default function App() {
     player.seek(safe);
   }, []);
 
+  const handleSeekToSpike = useCallback(
+    (timestampMs: number): void => {
+      const safe = Number.isFinite(timestampMs) ? Math.max(0, timestampMs) : 0;
+      setSelectedSpikeMs(safe);
+      lastTimeMsRef.current = safe;
+      timelineRef.current?.setPlayheadMs(safe);
+      transportRef.current?.setTimeMs(safe);
+      playerRef.current?.seek(safe);
+      refreshPausedPreview();
+    },
+    [refreshPausedPreview]
+  );
+
   const handleTrimChange = useCallback((startMs: number, endMs: number): void => {
     setExportOptions((prev) => ({
       ...prev,
@@ -1368,19 +1742,8 @@ export default function App() {
   }, [pushToast]);
 
   // ---------------------------------------------------------------------------
-  // Export dialog workflow
+  // Export panel workflow
   // ---------------------------------------------------------------------------
-  const openExportDialog = useCallback((): void => {
-    if (!videoRef.current) return;
-    setExportError(null);
-    setExportProgress(null);
-    setExportOpen(true);
-  }, []);
-
-  const closeExportDialog = useCallback((): void => {
-    setExportOpen(false);
-  }, []);
-
   const handleExportOptionsChange = useCallback(
     (patch: Partial<ExportOptions>): void => {
       setExportOptions((prev) => ({ ...prev, ...patch }));
@@ -1494,70 +1857,8 @@ export default function App() {
   // ---------------------------------------------------------------------------
   // Render
   // ---------------------------------------------------------------------------
-  const handleOpenLeftSection = useCallback((id: string): void => {
-    setLeftOpen(true);
-    setFocusSection({ id, seq: ++focusSeqRef.current });
-  }, []);
-
-  const handleOpenRightSection = useCallback((id: string): void => {
-    setRightOpen(true);
-    setFocusSection({ id, seq: ++focusSeqRef.current });
-  }, []);
-
-  const leftRailItems = useMemo<ReadonlyArray<SidebarRailItem>>(
-    () => [
-      {
-        id: 'video-info',
-        label: 'Video information',
-        icon: <FilmSlate size={16} aria-hidden="true" />,
-        onSelect: () => handleOpenLeftSection('video-info'),
-      },
-      {
-        id: 'lens-profile',
-        label: 'Lens profile',
-        icon: <Aperture size={16} aria-hidden="true" />,
-        onSelect: () => handleOpenLeftSection('lens-profile'),
-      },
-      {
-        id: 'motion-data',
-        label: 'Motion data',
-        icon: <Waveform size={16} aria-hidden="true" />,
-        onSelect: () => handleOpenLeftSection('motion-data'),
-      },
-    ],
-    [handleOpenLeftSection]
-  );
-
-  const rightRailItems = useMemo<ReadonlyArray<SidebarRailItem>>(
-    () => [
-      {
-        id: 'sync',
-        label: 'Synchronization',
-        icon: <ArrowsClockwise size={16} aria-hidden="true" />,
-        onSelect: () => handleOpenRightSection('sync'),
-      },
-      {
-        id: 'stabilization',
-        label: 'Stabilization',
-        icon: <CubeFocus size={16} aria-hidden="true" />,
-        onSelect: () => handleOpenRightSection('stabilization'),
-      },
-      {
-        id: 'advanced',
-        label: 'Advanced',
-        icon: <Faders size={16} aria-hidden="true" />,
-        onSelect: () => handleOpenRightSection('advanced'),
-      },
-    ],
-    [handleOpenRightSection]
-  );
-
-  const handleToggleLeft = useCallback((): void => {
-    setLeftOpen((prev) => !prev);
-  }, []);
-
-  const handleToggleRight = useCallback((): void => {
-    setRightOpen((prev) => !prev);
+  const handleToggleSidebar = useCallback((): void => {
+    setSidebarOpen((prev) => !prev);
   }, []);
 
   const handleResetSettings = useCallback((): void => {
@@ -1586,6 +1887,7 @@ export default function App() {
     openSeqRef.current += 1;
     uniformEpochRef.current += 1;
     inFlightRef.current = false;
+    closeVideoFrame(pendingFrameRef.current?.frame);
     pendingFrameRef.current = null;
     latestUniformsRef.current = null;
     activeFileRef.current = null;
@@ -1603,6 +1905,12 @@ export default function App() {
     exportAbortRef.current = null;
     syncAbortRef.current?.abort();
     syncAbortRef.current = null;
+    opticalAbortRef.current?.abort();
+    opticalAbortRef.current = null;
+    if (opticalRefitTimerRef.current !== null) {
+      window.clearTimeout(opticalRefitTimerRef.current);
+      opticalRefitTimerRef.current = null;
+    }
     playerRef.current?.unload();
 
     const prevEngine = engineRef.current;
@@ -1619,6 +1927,9 @@ export default function App() {
     setChartData(null);
     setSelectedLens(null);
     setExternalGyroName(null);
+    setO4Diagnostics(null);
+    setSelectedSpikeMs(null);
+    lastO4ParamSigRef.current = '';
     setParams({ ...DEFAULT_STABILIZATION_PARAMS });
     setExportOptions({ ...DEFAULT_EXPORT_OPTIONS });
     setPreviewResolution('full');
@@ -1629,13 +1940,18 @@ export default function App() {
     setShowSafeArea(false);
     setFpsReadout(undefined);
     setError(null);
-    setExportOpen(false);
+    setMobileSheetOpen(false);
     setExporting(false);
     setExportProgress(null);
     setExportError(null);
     setSyncSettings({ ...DEFAULT_SYNC_SETTINGS });
     setSyncing(false);
     setSyncProgress(null);
+    setOpticalInfo(null);
+    setOpticalAnalyzing(false);
+    setOpticalProgress(null);
+    setOpticalStrength(0.5);
+    setOpticalPerFrame(false);
     pushToast('Workspace reset');
   }, [pushToast]);
 
@@ -1644,14 +1960,12 @@ export default function App() {
       hasVideo={video !== null}
       onOpenFile={openFilePicker}
       onReset={handleResetAll}
-      onExport={openExportDialog}
       onOpenAbout={() => setAboutOpen(true)}
-      resetDisabled={!video || exporting || syncing}
-      exportDisabled={!video || exporting || syncing}
+      resetDisabled={!video || exporting || syncing || opticalAnalyzing}
     />
   );
 
-  const leftPanel = (
+  const inputPanel = (
     <LeftInspector
       video={video}
       params={params}
@@ -1673,11 +1987,34 @@ export default function App() {
       }}
       externalGyroName={externalGyroName}
       exportingProject={exportingProject}
-      focusSection={focusSection}
+      o4Diagnostics={o4Diagnostics}
+      selectedSpikeMs={selectedSpikeMs}
+      showUnscrubbedGhost={showUnscrubbedGhost}
+      onToggleUnscrubbedGhost={setShowUnscrubbedGhost}
+      onSeekToSpike={handleSeekToSpike}
+      opticalInfo={opticalInfo}
+      opticalAnalyzing={opticalAnalyzing}
+      opticalProgress={opticalProgress}
+      opticalStrength={opticalStrength}
+      opticalPerFrame={opticalPerFrame}
+      onStartOpticalCorrection={() => {
+        void handleStartOpticalCorrection();
+      }}
+      onCancelOpticalCorrection={handleCancelOpticalCorrection}
+      onToggleOpticalEnabled={(enabled) => {
+        void handleToggleOpticalEnabled(enabled);
+      }}
+      onChangeOpticalStrength={handleChangeOpticalStrength}
+      onChangeOpticalPerFrame={(perFrame) => {
+        void handleChangeOpticalPerFrame(perFrame);
+      }}
+      onClearOpticalCorrection={() => {
+        void handleClearOpticalCorrection();
+      }}
     />
   );
 
-  const rightPanel = (
+  const propertiesPanel = (
     <RightInspector
       video={video}
       params={params}
@@ -1708,7 +2045,29 @@ export default function App() {
         void handleExportProjectJson();
       }}
       onResetSettings={handleResetSettings}
-      focusSection={focusSection}
+    />
+  );
+
+  const exportPanel = (
+    <ExportPanel
+      active={activeTab === 'export' && (sidebarOpen || mobileSheetOpen)}
+      options={exportOptions}
+      onOptionsChange={handleExportOptionsChange}
+      onExport={() => {
+        void handleStartExport();
+      }}
+      onExportProjectJson={() => {
+        void handleExportProjectJson();
+      }}
+      onCancel={handleCancelExport}
+      exporting={exporting}
+      progress={exportProgress}
+      source={video}
+      stats={chartData?.stats ?? null}
+      videoSpeed={params.videoSpeed}
+      videoRotationDeg={params.videoRotationDeg}
+      renderingDevices={renderingDevices}
+      error={exportError}
     />
   );
 
@@ -1779,6 +2138,9 @@ export default function App() {
         trimEndMs={effectiveTrimEndMs}
         onSeek={handleTimelineSeek}
         onTrimChange={handleTrimChange}
+        selectedSpikeMs={selectedSpikeMs}
+        onSelectSpike={setSelectedSpikeMs}
+        showUnscrubbedGhost={showUnscrubbedGhost}
       />
     </div>
   ) : null;
@@ -1809,10 +2171,15 @@ export default function App() {
 
       <AppShell
         header={header}
-        leftPanel={leftPanel}
-        rightPanel={rightPanel}
-        leftRailItems={leftRailItems}
-        rightRailItems={rightRailItems}
+        inputPanel={inputPanel}
+        propertiesPanel={propertiesPanel}
+        exportPanel={exportPanel}
+        activeTab={activeTab}
+        onActiveTabChange={setActiveTab}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={handleToggleSidebar}
+        mobileSheetOpen={mobileSheetOpen}
+        onMobileSheetOpenChange={setMobileSheetOpen}
         ambientCanvasRef={ambientCanvasRef}
         videoAspectRatio={
           displayVideoWidth > 0 && displayVideoHeight > 0
@@ -1822,35 +2189,9 @@ export default function App() {
         viewport={viewport}
         controls={controls}
         timeline={timeline}
-        leftOpen={leftOpen}
-        rightOpen={rightOpen}
-        onToggleLeft={handleToggleLeft}
-        onToggleRight={handleToggleRight}
         hasVideo={video !== null}
         emptyState={emptyState}
         onFileDrop={handleFileDrop}
-      />
-
-      <ExportDialog
-        open={exportOpen}
-        onClose={closeExportDialog}
-        options={exportOptions}
-        onOptionsChange={handleExportOptionsChange}
-        onExport={() => {
-          void handleStartExport();
-        }}
-        onExportProjectJson={() => {
-          void handleExportProjectJson();
-        }}
-        onCancel={handleCancelExport}
-        exporting={exporting}
-        progress={exportProgress}
-        source={video}
-        stats={chartData?.stats ?? null}
-        videoSpeed={params.videoSpeed}
-        videoRotationDeg={params.videoRotationDeg}
-        renderingDevices={renderingDevices}
-        error={exportError}
       />
 
       <AboutDialog open={aboutOpen} onClose={() => setAboutOpen(false)} />

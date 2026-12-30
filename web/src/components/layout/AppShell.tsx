@@ -1,48 +1,96 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useEffect, useRef, useState } from 'react';
-import type { ReactNode, Ref } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  CSSProperties,
+  KeyboardEvent,
+  PointerEvent as ReactPointerEvent,
+  ReactNode,
+  Ref,
+} from 'react';
 import {
+  DownloadSimple,
   FilmStrip,
   SidebarSimple,
   SlidersHorizontal,
 } from '@phosphor-icons/react';
 import { GyrofluxLogo } from '../../assets/GyrofluxLogo';
-import { BottomDrawer, Button, SegmentedTabs, Tooltip } from '../../ui';
-import type { SegmentedTabItem } from '../../ui';
+import { BottomDrawer, Button, SegmentedTabs, Tooltip } from '@/ui';
+import type { SegmentedTabItem } from '@/ui';
 
-export interface SidebarRailItem {
-  id: string;
-  label: string;
-  icon: ReactNode;
-  onSelect: () => void;
-}
+export type InspectorTab = 'input' | 'properties' | 'export';
 
 export interface AppShellProps {
   header: ReactNode;
-  leftPanel: ReactNode;
-  rightPanel: ReactNode;
-  leftRailItems?: ReadonlyArray<SidebarRailItem>;
-  rightRailItems?: ReadonlyArray<SidebarRailItem>;
+  inputPanel: ReactNode;
+  propertiesPanel: ReactNode;
+  exportPanel: ReactNode;
+  activeTab: InspectorTab;
+  onActiveTabChange: (tab: InspectorTab) => void;
+  sidebarOpen: boolean;
+  onToggleSidebar: () => void;
+  mobileSheetOpen?: boolean;
+  onMobileSheetOpenChange?: (open: boolean) => void;
   ambientCanvasRef?: Ref<HTMLCanvasElement>;
   videoAspectRatio?: number | null;
   viewport: ReactNode;
   controls?: ReactNode;
   timeline: ReactNode;
-  leftOpen: boolean;
-  rightOpen: boolean;
-  onToggleLeft: () => void;
-  onToggleRight: () => void;
   hasVideo: boolean;
   emptyState: ReactNode;
   onFileDrop: (file: File) => void;
 }
 
-type MobileTab = 'clip' | 'stabilize';
-
-const MOBILE_TABS: ReadonlyArray<SegmentedTabItem<MobileTab>> = [
-  { value: 'clip', label: 'Motion & Lens' },
-  { value: 'stabilize', label: 'Stabilize' },
+const INSPECTOR_TABS: ReadonlyArray<SegmentedTabItem<InspectorTab>> = [
+  { value: 'input', label: 'Input' },
+  { value: 'properties', label: 'Properties' },
+  { value: 'export', label: 'Export' },
 ];
+
+const SIDEBAR_WIDTH_STORAGE_KEY = 'gyroflux.sidebarWidth';
+const SIDEBAR_DEFAULT_WIDTH = 320;
+const SIDEBAR_MIN_WIDTH = 260;
+const SIDEBAR_MAX_WIDTH = 540;
+const SIDEBAR_KEYBOARD_STEP = 16;
+
+function getMaxSidebarWidth(): number {
+  if (typeof window === 'undefined') return SIDEBAR_MAX_WIDTH;
+  return Math.max(
+    SIDEBAR_MIN_WIDTH,
+    Math.min(SIDEBAR_MAX_WIDTH, Math.floor(window.innerWidth * 0.48)),
+  );
+}
+
+function clampSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return SIDEBAR_DEFAULT_WIDTH;
+  return Math.round(
+    Math.max(SIDEBAR_MIN_WIDTH, Math.min(getMaxSidebarWidth(), width)),
+  );
+}
+
+function loadSidebarWidth(): number {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return SIDEBAR_DEFAULT_WIDTH;
+    }
+    const raw = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    if (!raw) return SIDEBAR_DEFAULT_WIDTH;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed)
+      ? clampSidebarWidth(parsed)
+      : SIDEBAR_DEFAULT_WIDTH;
+  } catch {
+    return SIDEBAR_DEFAULT_WIDTH;
+  }
+}
+
+function persistSidebarWidth(width: number): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(Math.round(width)));
+  } catch {
+    /* ignore storage failures */
+  }
+}
 
 function dataTransferHasFiles(dataTransfer: DataTransfer | null): boolean {
   if (!dataTransfer) return false;
@@ -70,31 +118,98 @@ function useIsMobileViewport(): boolean {
 
 export function AppShell({
   header,
-  leftPanel,
-  rightPanel,
-  leftRailItems = [],
-  rightRailItems = [],
+  inputPanel,
+  propertiesPanel,
+  exportPanel,
+  activeTab,
+  onActiveTabChange,
+  sidebarOpen,
+  onToggleSidebar,
+  mobileSheetOpen: mobileSheetOpenProp,
+  onMobileSheetOpenChange,
   ambientCanvasRef,
   videoAspectRatio = null,
   viewport,
   controls,
   timeline,
-  leftOpen,
-  rightOpen,
-  onToggleLeft,
-  onToggleRight,
   hasVideo,
   emptyState,
   onFileDrop,
 }: AppShellProps) {
   const isMobile = useIsMobileViewport();
-  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
-  const [mobileTab, setMobileTab] = useState<MobileTab>('stabilize');
+  const [internalMobileSheetOpen, setInternalMobileSheetOpen] = useState(false);
+  const isMobileSheetControlled = mobileSheetOpenProp !== undefined;
+  const mobileSheetOpen = isMobileSheetControlled
+    ? mobileSheetOpenProp
+    : internalMobileSheetOpen;
+
+  const setMobileSheetOpen = useCallback(
+    (next: boolean) => {
+      if (!isMobileSheetControlled) {
+        setInternalMobileSheetOpen(next);
+      }
+      onMobileSheetOpenChange?.(next);
+    },
+    [isMobileSheetControlled, onMobileSheetOpenChange],
+  );
+
+  const [sidebarWidth, setSidebarWidth] = useState<number>(loadSidebarWidth);
+  const [resizing, setResizing] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [stageBox, setStageBox] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
   const onFileDropRef = useRef(onFileDrop);
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
+
+  const resizeDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startWidth: number;
+  } | null>(null);
+  const savedBodyStyleRef = useRef<{ cursor: string; userSelect: string } | null>(null);
+
+  const restoreBodyDragStyles = useCallback(() => {
+    const saved = savedBodyStyleRef.current;
+    if (!saved || typeof document === 'undefined') return;
+    document.body.style.cursor = saved.cursor;
+    document.body.style.userSelect = saved.userSelect;
+    savedBodyStyleRef.current = null;
+  }, []);
+
+  const finishResize = useCallback(
+    (commitWidth?: number) => {
+      if (!resizeDragRef.current && !savedBodyStyleRef.current) return;
+      resizeDragRef.current = null;
+      restoreBodyDragStyles();
+      setResizing(false);
+      persistSidebarWidth(commitWidth ?? sidebarWidthRef.current);
+    },
+    [restoreBodyDragStyles],
+  );
+
+  useEffect(() => {
+    return () => {
+      resizeDragRef.current = null;
+      restoreBodyDragStyles();
+    };
+  }, [restoreBodyDragStyles]);
+
+  useEffect(() => {
+    if (!sidebarOpen || isMobile) {
+      finishResize();
+    }
+  }, [sidebarOpen, isMobile, finishResize]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleWindowResize = () => {
+      setSidebarWidth((prev) => clampSidebarWidth(prev));
+    };
+    window.addEventListener('resize', handleWindowResize);
+    return () => window.removeEventListener('resize', handleWindowResize);
+  }, []);
 
   useEffect(() => {
     const el = stageWrapRef.current;
@@ -137,7 +252,7 @@ export function AppShell({
     if (!isMobile && mobileSheetOpen) {
       setMobileSheetOpen(false);
     }
-  }, [isMobile, mobileSheetOpen]);
+  }, [isMobile, mobileSheetOpen, setMobileSheetOpen]);
 
   useEffect(() => {
     const handleDragEnter = (e: DragEvent) => {
@@ -167,7 +282,10 @@ export function AppShell({
     };
 
     const handleDrop = (e: DragEvent) => {
-      if (!dataTransferHasFiles(e.dataTransfer) && (!e.dataTransfer || e.dataTransfer.files.length === 0)) {
+      if (
+        !dataTransferHasFiles(e.dataTransfer) &&
+        (!e.dataTransfer || e.dataTransfer.files.length === 0)
+      ) {
         return;
       }
       e.preventDefault();
@@ -189,12 +307,117 @@ export function AppShell({
     };
   }, []);
 
-  const openMobileTab = (tab: MobileTab) => {
-    setMobileTab(tab);
+  const handleResizePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    if (typeof document !== 'undefined' && !savedBodyStyleRef.current) {
+      savedBodyStyleRef.current = {
+        cursor: document.body.style.cursor,
+        userSelect: document.body.style.userSelect,
+      };
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+    }
+    resizeDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startWidth: sidebarWidthRef.current,
+    };
+    setResizing(true);
+  };
+
+  const handleResizePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = resizeDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const nextWidth = clampSidebarWidth(drag.startWidth + (drag.startX - e.clientX));
+    if (nextWidth !== sidebarWidthRef.current) {
+      sidebarWidthRef.current = nextWidth;
+      setSidebarWidth(nextWidth);
+    }
+  };
+
+  const handleResizePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = resizeDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      /* pointer capture already released */
+    }
+    finishResize(sidebarWidthRef.current);
+  };
+
+  const handleResizeDoubleClick = () => {
+    const resetWidth = clampSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    sidebarWidthRef.current = resetWidth;
+    setSidebarWidth(resetWidth);
+    persistSidebarWidth(resetWidth);
+  };
+
+  const handleResizeKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    let nextWidth: number | null = null;
+    if (e.key === 'ArrowLeft') {
+      nextWidth = clampSidebarWidth(sidebarWidthRef.current + SIDEBAR_KEYBOARD_STEP);
+    } else if (e.key === 'ArrowRight') {
+      nextWidth = clampSidebarWidth(sidebarWidthRef.current - SIDEBAR_KEYBOARD_STEP);
+    } else if (e.key === 'Home') {
+      nextWidth = getMaxSidebarWidth();
+    } else if (e.key === 'End') {
+      nextWidth = SIDEBAR_MIN_WIDTH;
+    } else if (e.key === 'Enter' || e.key === '0') {
+      nextWidth = clampSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    }
+    if (nextWidth === null) return;
+    e.preventDefault();
+    sidebarWidthRef.current = nextWidth;
+    setSidebarWidth(nextWidth);
+    persistSidebarWidth(nextWidth);
+  };
+
+  const openMobileTab = (tab: InspectorTab) => {
+    onActiveTabChange(tab);
     setMobileSheetOpen(true);
   };
 
+  const selectRailTab = (tab: InspectorTab) => {
+    onActiveTabChange(tab);
+    if (!sidebarOpen) {
+      onToggleSidebar();
+    }
+  };
+
+  const activePanel =
+    activeTab === 'input'
+      ? inputPanel
+      : activeTab === 'export'
+        ? exportPanel
+        : propertiesPanel;
+
+  const railTabs: ReadonlyArray<{
+    tab: InspectorTab;
+    label: string;
+    icon: ReactNode;
+  }> = [
+    { tab: 'input', label: 'Input', icon: <FilmStrip size={16} aria-hidden="true" /> },
+    {
+      tab: 'properties',
+      label: 'Properties',
+      icon: <SlidersHorizontal size={16} aria-hidden="true" />,
+    },
+    {
+      tab: 'export',
+      label: 'Export',
+      icon: <DownloadSimple size={16} aria-hidden="true" />,
+    },
+  ];
+
   const vaulActive = isMobile && mobileSheetOpen;
+  const sidebarStyle = {
+    '--gf-sidebar-width': `${sidebarWidth}px`,
+  } as CSSProperties;
 
   return (
     <div className="relative flex h-dvh w-full flex-col overflow-hidden bg-black font-sans text-ink antialiased">
@@ -205,66 +428,6 @@ export function AppShell({
         {header}
 
         <div className="relative flex min-h-0 flex-1">
-          {!isMobile ? (
-            <aside
-              aria-label="Motion and lens inspector"
-              data-side="left"
-              data-open={leftOpen ? 'true' : 'false'}
-              className="gf-side-panel relative z-20 shrink-0 overflow-hidden"
-            >
-              {leftOpen ? (
-                <div className="flex h-full w-[272px] flex-col bg-transparent">
-                  <div className="flex h-8 shrink-0 items-center justify-between px-3.5">
-                    <span className="gf-label">Source</span>
-                    <Tooltip content="Collapse Source sidebar" side="right">
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        iconOnly
-                        onClick={onToggleLeft}
-                        aria-label="Collapse Source sidebar"
-                      >
-                        <SidebarSimple size={15} aria-hidden="true" />
-                      </Button>
-                    </Tooltip>
-                  </div>
-                  <div className="min-h-0 flex-1">{leftPanel}</div>
-                </div>
-              ) : (
-                <div className="flex h-full w-[48px] flex-col items-center gap-2 bg-transparent py-1.5">
-                  <Tooltip content="Expand Source sidebar" side="right">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      iconOnly
-                      onClick={onToggleLeft}
-                      aria-label="Expand Source sidebar"
-                      className="h-8 w-8 text-ink-2 hover:text-ink"
-                    >
-                      <SidebarSimple size={16} aria-hidden="true" />
-                    </Button>
-                  </Tooltip>
-                  <div className="flex flex-col items-center gap-2 pt-1">
-                    {leftRailItems.map((item) => (
-                      <Tooltip key={item.id} content={item.label} side="right">
-                        <Button
-                          variant="secondary"
-                          size="md"
-                          iconOnly
-                          onClick={item.onSelect}
-                          aria-label={`Open ${item.label}`}
-                          className="h-9 w-9 rounded-[11px] text-ink-2 hover:text-ink"
-                        >
-                          {item.icon}
-                        </Button>
-                      </Tooltip>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </aside>
-          ) : null}
-
           <main className="relative z-10 flex min-h-0 min-w-0 flex-1 flex-col gap-2.5 bg-transparent px-2 pb-2 pt-0.5 sm:gap-3 sm:px-3 sm:pb-3">
             {/* Island 1: Aspect-fitted video island with live YouTube-style ambient glow underneath */}
             <div
@@ -304,58 +467,101 @@ export function AppShell({
 
           {!isMobile ? (
             <aside
-              aria-label="Stabilization inspector"
+              aria-label="Inspector"
               data-side="right"
-              data-open={rightOpen ? 'true' : 'false'}
+              data-open={sidebarOpen ? 'true' : 'false'}
+              data-resizing={resizing ? 'true' : 'false'}
+              style={sidebarStyle}
               className="gf-side-panel relative z-20 shrink-0 overflow-hidden"
             >
-              {rightOpen ? (
-                <div className="flex h-full w-[272px] flex-col bg-transparent">
-                  <div className="flex h-8 shrink-0 items-center justify-between px-3.5">
-                    <Tooltip content="Collapse Adjust sidebar" side="left">
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        iconOnly
-                        onClick={onToggleRight}
-                        aria-label="Collapse Adjust sidebar"
-                      >
-                        <SidebarSimple size={15} className="-scale-x-100" aria-hidden="true" />
-                      </Button>
-                    </Tooltip>
-                    <span className="gf-label">Adjust</span>
+              {sidebarOpen ? (
+                <>
+                  <div
+                    role="separator"
+                    tabIndex={0}
+                    aria-orientation="vertical"
+                    aria-label="Resize inspector sidebar"
+                    aria-valuemin={SIDEBAR_MIN_WIDTH}
+                    aria-valuemax={SIDEBAR_MAX_WIDTH}
+                    aria-valuenow={sidebarWidth}
+                    data-active={resizing ? 'true' : 'false'}
+                    className="gf-resize-handle"
+                    onPointerDown={handleResizePointerDown}
+                    onPointerMove={handleResizePointerMove}
+                    onPointerUp={handleResizePointerUp}
+                    onPointerCancel={handleResizePointerUp}
+                    onDoubleClick={handleResizeDoubleClick}
+                    onKeyDown={handleResizeKeyDown}
+                  />
+                  <div
+                    style={{ width: `${sidebarWidth}px` }}
+                    className="flex h-full flex-col bg-transparent"
+                  >
+                    <div className="flex shrink-0 items-center gap-1.5 px-2.5 pb-1.5 pt-0.5">
+                      <Tooltip content="Collapse sidebar" side="left">
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          iconOnly
+                          onClick={onToggleSidebar}
+                          aria-label="Collapse sidebar"
+                          className="shrink-0"
+                        >
+                          <SidebarSimple
+                            size={15}
+                            className="-scale-x-100"
+                            aria-hidden="true"
+                          />
+                        </Button>
+                      </Tooltip>
+                      <SegmentedTabs
+                        value={activeTab}
+                        onValueChange={onActiveTabChange}
+                        items={INSPECTOR_TABS}
+                        ariaLabel="Inspector panels"
+                        className="min-w-0 flex-1"
+                      />
+                    </div>
+                    <div className="min-h-0 flex-1">{activePanel}</div>
                   </div>
-                  <div className="min-h-0 flex-1">{rightPanel}</div>
-                </div>
+                </>
               ) : (
                 <div className="flex h-full w-[48px] flex-col items-center gap-2 bg-transparent py-1.5">
-                  <Tooltip content="Expand Adjust sidebar" side="left">
+                  <Tooltip content="Expand sidebar" side="left">
                     <Button
                       variant="ghost"
                       size="sm"
                       iconOnly
-                      onClick={onToggleRight}
-                      aria-label="Expand Adjust sidebar"
+                      onClick={onToggleSidebar}
+                      aria-label="Expand sidebar"
                       className="h-8 w-8 text-ink-2 hover:text-ink"
                     >
-                      <SidebarSimple size={16} className="-scale-x-100" aria-hidden="true" />
+                      <SidebarSimple size={16} aria-hidden="true" />
                     </Button>
                   </Tooltip>
                   <div className="flex flex-col items-center gap-2 pt-1">
-                    {rightRailItems.map((item) => (
-                      <Tooltip key={item.id} content={item.label} side="left">
-                        <Button
-                          variant="secondary"
-                          size="md"
-                          iconOnly
-                          onClick={item.onSelect}
-                          aria-label={`Open ${item.label}`}
-                          className="h-9 w-9 rounded-[11px] text-ink-2 hover:text-ink"
-                        >
-                          {item.icon}
-                        </Button>
-                      </Tooltip>
-                    ))}
+                    {railTabs.map((item) => {
+                      const isActive = activeTab === item.tab;
+                      return (
+                        <Tooltip key={item.tab} content={item.label} side="left">
+                          <Button
+                            variant="ghost"
+                            size="md"
+                            iconOnly
+                            onClick={() => selectRailTab(item.tab)}
+                            aria-label={`Open ${item.label}`}
+                            aria-pressed={isActive}
+                            className={
+                              isActive
+                                ? 'h-9 w-9 rounded-[11px] bg-hover text-ink'
+                                : 'h-9 w-9 rounded-[11px] text-ink-2 hover:text-ink'
+                            }
+                          >
+                            {item.icon}
+                          </Button>
+                        </Tooltip>
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -369,29 +575,41 @@ export function AppShell({
             aria-label="Inspector sheets"
             className="shrink-0 bg-canvas px-3 pt-1 pb-[max(8px,env(safe-area-inset-bottom))]"
           >
-            <div className="grid grid-cols-2 gap-2">
-              <Tooltip content="Motion & Lens" side="top">
+            <div className="grid grid-cols-3 gap-2">
+              <Tooltip content="Input" side="top">
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() => openMobileTab('clip')}
-                  aria-expanded={mobileSheetOpen && mobileTab === 'clip'}
+                  onClick={() => openMobileTab('input')}
+                  aria-expanded={mobileSheetOpen && activeTab === 'input'}
                   className="h-9 w-full justify-center text-[12px]"
                 >
                   <FilmStrip size={14} aria-hidden="true" />
-                  <span>Motion &amp; Lens</span>
+                  <span>Input</span>
                 </Button>
               </Tooltip>
-              <Tooltip content="Stabilize" side="top">
+              <Tooltip content="Properties" side="top">
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() => openMobileTab('stabilize')}
-                  aria-expanded={mobileSheetOpen && mobileTab === 'stabilize'}
+                  onClick={() => openMobileTab('properties')}
+                  aria-expanded={mobileSheetOpen && activeTab === 'properties'}
                   className="h-9 w-full justify-center text-[12px]"
                 >
                   <SlidersHorizontal size={14} aria-hidden="true" />
-                  <span>Stabilize</span>
+                  <span>Properties</span>
+                </Button>
+              </Tooltip>
+              <Tooltip content="Export" side="top">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => openMobileTab('export')}
+                  aria-expanded={mobileSheetOpen && activeTab === 'export'}
+                  className="h-9 w-full justify-center text-[12px]"
+                >
+                  <DownloadSimple size={14} aria-hidden="true" />
+                  <span>Export</span>
                 </Button>
               </Tooltip>
             </div>
@@ -403,18 +621,18 @@ export function AppShell({
       {isMobile ? (
         <BottomDrawer
           open={mobileSheetOpen}
-          onOpenChange={(next) => setMobileSheetOpen(next)}
+          onOpenChange={setMobileSheetOpen}
           headerExtra={
             <SegmentedTabs
-              value={mobileTab}
-              onValueChange={setMobileTab}
-              items={MOBILE_TABS}
+              value={activeTab}
+              onValueChange={onActiveTabChange}
+              items={INSPECTOR_TABS}
               ariaLabel="Inspector panels"
               className="w-full"
             />
           }
         >
-          {mobileTab === 'clip' ? leftPanel : rightPanel}
+          {activePanel}
         </BottomDrawer>
       ) : null}
 
