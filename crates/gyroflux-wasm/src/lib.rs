@@ -19,14 +19,20 @@ use std::sync::{
 };
 
 use gyroflow_core::filtering::{Lowpass, Median};
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 use gyroflow_core::gyro_source::FileLoadOptions;
-use gyroflow_core::gyro_source::{GyroSource, TimeIMU, TimeQuat};
+use gyroflow_core::gyro_source::{
+    optical_correction::MeasuredParts,
+    GyroSource, OpticalCorrection, OpticalCorrectionSettings, Quat64, TimeIMU, TimeQuat, TrackingMethod,
+};
 use gyroflow_core::lens_profile::LensProfile;
 use gyroflow_core::stabilization::{
     distortion_model_from_name, projection, ComputeParams, FrameTransform, Interpolation, KernelParams,
 };
 use gyroflow_core::stabilization_params::{BackgroundMode, ReadoutDirection};
+use gyroflow_core::synchronization::optical_motion::{
+    self, context_checksum, measurement_params, Observation, OpticalMeasurements, OpticalPairSession,
+};
 use gyroflow_core::synchronization::{optimsync::OptimSync, GrayImage, PoseEstimator, SyncParams};
 use gyroflow_core::{GyroflowProjectType, StabilizationManager};
 use serde::{Deserialize, Serialize};
@@ -114,6 +120,9 @@ pub struct StabilizationParamsState {
     pub integration_method: String,
     pub gyro_offset_ms: f64,
     pub o4_gyro_scrub_enabled: bool,
+    pub o4_scrub_sensitivity: String,
+    pub o4_remove_tail: bool,
+    pub o4_excluded_spikes_ms: Vec<f64>,
     // Background & Advanced
     pub background_mode: String,
     pub background_color: String,
@@ -180,6 +189,9 @@ impl Default for StabilizationParamsState {
             integration_method: "vqf".to_string(),
             gyro_offset_ms: 0.0,
             o4_gyro_scrub_enabled: false,
+            o4_scrub_sensitivity: "balanced".to_string(),
+            o4_remove_tail: true,
+            o4_excluded_spikes_ms: Vec::new(),
             background_mode: "solid".to_string(),
             background_color: "#111111".to_string(),
             background_margin: 0.2,
@@ -248,6 +260,9 @@ struct StabilizationParamsPatch {
     pub integration_method: Option<String>,
     pub gyro_offset_ms: Option<f64>,
     pub o4_gyro_scrub_enabled: Option<bool>,
+    pub o4_scrub_sensitivity: Option<String>,
+    pub o4_remove_tail: Option<bool>,
+    pub o4_excluded_spikes_ms: Option<Vec<f64>>,
     pub background_mode: Option<String>,
     pub background_color: Option<String>,
     pub background_margin: Option<f64>,
@@ -258,6 +273,9 @@ struct StabilizationParamsPatch {
 #[derive(PartialEq, Eq)]
 struct ImuProcessingKey {
     o4_gyro_scrub_enabled: bool,
+    o4_scrub_sensitivity: String,
+    o4_remove_tail: bool,
+    o4_excluded_spikes_ms: Vec<u64>,
     low_pass_filter_enabled: bool,
     low_pass_filter_hz: u64,
     median_filter_enabled: bool,
@@ -278,6 +296,9 @@ impl StabilizationParamsState {
     fn imu_processing_key(&self) -> ImuProcessingKey {
         ImuProcessingKey {
             o4_gyro_scrub_enabled: self.o4_gyro_scrub_enabled,
+            o4_scrub_sensitivity: self.o4_scrub_sensitivity.clone(),
+            o4_remove_tail: self.o4_remove_tail,
+            o4_excluded_spikes_ms: self.o4_excluded_spikes_ms.iter().map(|v| v.to_bits()).collect(),
             low_pass_filter_enabled: self.low_pass_filter_enabled,
             low_pass_filter_hz: self.low_pass_filter_hz.to_bits(),
             median_filter_enabled: self.median_filter_enabled,
@@ -351,6 +372,14 @@ impl StabilizationParamsState {
         if let Some(v) = patch.integration_method { self.integration_method = v; }
         if let Some(v) = patch.gyro_offset_ms { if v.is_finite() { self.gyro_offset_ms = v; } }
         if let Some(v) = patch.o4_gyro_scrub_enabled { self.o4_gyro_scrub_enabled = v; }
+        if let Some(v) = patch.o4_scrub_sensitivity {
+            let parsed = o4_scrubber::O4ScrubSensitivity::from_str_lossy(&v);
+            self.o4_scrub_sensitivity = parsed.as_str().to_string();
+        }
+        if let Some(v) = patch.o4_remove_tail { self.o4_remove_tail = v; }
+        if let Some(v) = patch.o4_excluded_spikes_ms {
+            self.o4_excluded_spikes_ms = v.into_iter().filter(|x| x.is_finite()).collect();
+        }
         if let Some(v) = patch.background_mode { self.background_mode = v; }
         if let Some(v) = patch.background_color { self.background_color = v; }
         if let Some(v) = patch.background_margin { self.background_margin = v.clamp(0.0, 0.5); }
@@ -408,6 +437,16 @@ pub struct VideoSummary {
     pub has_embedded_gyro: bool,
     pub suspected_o4_i469d: bool,
     pub o4_spikes_detected: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_readout_time_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_readout_direction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integration_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_embedded_lens: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_lens_profile: Option<LensProfileSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -652,6 +691,45 @@ struct StabilizationStats {
     pub max_zoom_percent: f64,
 }
 
+/// Optical Correction state payload matching `OpticalCorrectionInfo` in `web/src/contracts/types.ts`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpticalCorrectionInfo {
+    available: bool,
+    has_correction: bool,
+    enabled: bool,
+    applied: bool,
+    stale: bool,
+    has_motion: bool,
+    strength: f64,
+    per_frame: bool,
+    frames: usize,
+    measured_frames: usize,
+    rms_deg: f64,
+}
+
+/// DJI O4 / O4 Pro diagnostics payload matching `O4Diagnostics` in `web/src/contracts/types.ts`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct O4Diagnostics {
+    detected_unit: Option<String>,
+    is_dji_o4: bool,
+    suspected_i469d: bool,
+    has_embedded_lens: bool,
+    lens_source_label: String,
+    gyro_source_label: String,
+    is_external_gyro: bool,
+    sample_rate_hz: f64,
+    scrub_applied: bool,
+    active_scrubbed_count: usize,
+    #[serde(rename = "preScrubRmsDegS")]
+    pre_scrub_rms_degs: f64,
+    #[serde(rename = "postScrubRmsDegS")]
+    post_scrub_rms_degs: f64,
+    rms_reduction_pct: f64,
+    spikes: Vec<o4_scrubber::O4SpikeDetail>,
+}
+
 struct ChartBuffers {
     timestamps_ms: Vec<f64>,
     raw_x: Vec<f32>,
@@ -660,6 +738,18 @@ struct ChartBuffers {
     smooth_x: Vec<f32>,
     smooth_y: Vec<f32>,
     smooth_z: Vec<f32>,
+    quat_x: Option<Vec<f32>>,
+    quat_y: Option<Vec<f32>>,
+    quat_z: Option<Vec<f32>>,
+    quat_w: Option<Vec<f32>>,
+    smooth_quat_x: Option<Vec<f32>>,
+    smooth_quat_y: Option<Vec<f32>>,
+    smooth_quat_z: Option<Vec<f32>>,
+    smooth_quat_w: Option<Vec<f32>>,
+    zoom_fov: Option<Vec<f32>>,
+    unscrubbed_x: Option<Vec<f32>>,
+    unscrubbed_y: Option<Vec<f32>>,
+    unscrubbed_z: Option<Vec<f32>>,
     spike_timestamps_ms: Vec<f64>,
     sync_offsets_ms: Vec<SyncOffsetPoint>,
     stats: StabilizationStats,
@@ -804,6 +894,15 @@ fn map_readout_direction(name: &str) -> ReadoutDirection {
     }
 }
 
+fn readout_direction_to_str(dir: ReadoutDirection) -> &'static str {
+    match dir {
+        ReadoutDirection::TopToBottom => "top_to_bottom",
+        ReadoutDirection::BottomToTop => "bottom_to_top",
+        ReadoutDirection::LeftToRight => "left_to_right",
+        ReadoutDirection::RightToLeft => "right_to_left",
+    }
+}
+
 fn apply_ewa_coeffs(kp: &mut KernelParams, interp: Interpolation) {
     kp.interpolation = interp as i32;
     if kp.interpolation > 8 {
@@ -828,35 +927,412 @@ fn apply_ewa_coeffs(kp: &mut KernelParams, interp: Interpolation) {
     }
 }
 
+fn estimate_quat_sample_rate_hz(quats: &TimeQuat) -> f64 {
+    if quats.len() < 2 {
+        return 0.0;
+    }
+    let step = (quats.len() / 256).max(1);
+    let mut dts_ms = Vec::with_capacity(256);
+    let mut prev_ts: Option<i64> = None;
+    for (idx, (&ts, _)) in quats.iter().enumerate() {
+        if let Some(p) = prev_ts {
+            if idx % step == 0 && dts_ms.len() < 256 {
+                let dt_ms = (ts - p) as f64 / 1000.0;
+                if dt_ms.is_finite() && dt_ms > 0.0 && dt_ms < 1000.0 {
+                    dts_ms.push(dt_ms);
+                }
+            }
+        }
+        prev_ts = Some(ts);
+    }
+    if dts_ms.is_empty() {
+        return 0.0;
+    }
+    dts_ms.sort_by(|a, b| a.total_cmp(b));
+    let med = dts_ms[dts_ms.len() / 2];
+    if med > 1e-6 { 1000.0 / med } else { 0.0 }
+}
+
+/// Computes angular velocity (deg/s) from a `TimeQuat` using a ~5 ms (200 Hz equivalent)
+/// sliding window so high-rate 2000 Hz quaternion streams do not amplify 16-bit quantization noise.
 fn compute_angular_velocity_samples(quats: &TimeQuat) -> Vec<(f64, [f32; 3])> {
     if quats.len() < 2 {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(quats.len());
-    let mut iter = quats.iter();
-    let (mut prev_ts, mut prev_q) = match iter.next() {
-        Some((&t, &q)) => (t, q),
-        None => return Vec::new(),
+    let est_hz = estimate_quat_sample_rate_hz(quats);
+    let stride = if est_hz > 250.0 {
+        ((est_hz / 200.0).round() as usize).max(1)
+    } else {
+        1
     };
-    out.push((prev_ts as f64 / 1000.0, [0.0, 0.0, 0.0]));
-    for (&ts, &q) in iter {
-        let dt_s = (ts - prev_ts) as f64 / 1_000_000.0;
+    let entries: Vec<(i64, Quat64)> = quats.iter().map(|(&t, &q)| (t, q)).collect();
+    let mut out = Vec::with_capacity(entries.len());
+    for i in 0..entries.len() {
+        let prev_i = i.saturating_sub(stride);
+        let omega = if prev_i == i {
+            [0.0, 0.0, 0.0]
+        } else {
+            let dt_s = (entries[i].0 - entries[prev_i].0) as f64 / 1_000_000.0;
+            if dt_s > 1e-6 && dt_s < 1.0 {
+                let dq = entries[prev_i].1.inverse() * entries[i].1;
+                let sv = dq.scaled_axis();
+                [
+                    (sv.x / dt_s * RAD_TO_DEG) as f32,
+                    (sv.y / dt_s * RAD_TO_DEG) as f32,
+                    (sv.z / dt_s * RAD_TO_DEG) as f32,
+                ]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        };
+        out.push((entries[i].0 as f64 / 1000.0, omega));
+    }
+    out
+}
+
+/// Computes non-overlapping ~5 ms (~200 Hz) angular-velocity samples from a `TimeQuat`
+/// for O4 `I469D` spike detection without 2000 Hz finite-difference quantization spikes.
+fn compute_quat_detection_omega_200hz(quats: &TimeQuat) -> Vec<(f64, [f64; 3])> {
+    if quats.len() < 2 {
+        return Vec::new();
+    }
+    let est_hz = estimate_quat_sample_rate_hz(quats);
+    let stride = if est_hz > 250.0 {
+        ((est_hz / 200.0).round() as usize).max(1)
+    } else {
+        1
+    };
+    let entries: Vec<(i64, Quat64)> = quats.iter().map(|(&t, &q)| (t, q)).collect();
+    let mut out = Vec::with_capacity(entries.len() / stride + 1);
+    let mut prev_idx = 0usize;
+    out.push((entries[0].0 as f64 / 1000.0, [0.0, 0.0, 0.0]));
+    let mut i = stride;
+    while i < entries.len() {
+        let dt_s = (entries[i].0 - entries[prev_idx].0) as f64 / 1_000_000.0;
         let omega = if dt_s > 1e-6 && dt_s < 1.0 {
-            let dq = prev_q.inverse() * q;
+            let dq = entries[prev_idx].1.inverse() * entries[i].1;
             let sv = dq.scaled_axis();
             [
-                (sv.x / dt_s * RAD_TO_DEG) as f32,
-                (sv.y / dt_s * RAD_TO_DEG) as f32,
-                (sv.z / dt_s * RAD_TO_DEG) as f32,
+                sv.x / dt_s * RAD_TO_DEG,
+                sv.y / dt_s * RAD_TO_DEG,
+                sv.z / dt_s * RAD_TO_DEG,
             ]
         } else {
             [0.0, 0.0, 0.0]
         };
-        out.push((ts as f64 / 1000.0, omega));
-        prev_ts = ts;
-        prev_q = q;
+        out.push((entries[i].0 as f64 / 1000.0, omega));
+        prev_idx = i;
+        i += stride;
     }
     out
+}
+
+fn median_f64(vals: &mut [f64]) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        vals[mid]
+    } else {
+        0.5 * (vals[mid - 1] + vals[mid])
+    }
+}
+
+/// Estimates median body-frame angular velocity (rad/s) over `[t_start_us, t_end_us]`
+/// sampled at ~5 ms strides directly from the live `entries` quaternion slice.
+fn estimate_flank_omega_rads(
+    entries: &[(i64, Quat64)],
+    t_start_us: i64,
+    t_end_us: i64,
+    stride: usize,
+) -> Option<[f64; 3]> {
+    let n = entries.len();
+    if n < 2 {
+        return None;
+    }
+    let i0 = entries.partition_point(|&(t, _)| t < t_start_us).min(n - 1);
+    let i1 = entries.partition_point(|&(t, _)| t < t_end_us).min(n - 1);
+    if i1 <= i0 + stride {
+        return None;
+    }
+    let mut wx = Vec::new();
+    let mut wy = Vec::new();
+    let mut wz = Vec::new();
+    let mut i = i0 + stride;
+    while i <= i1 {
+        let prev = i - stride;
+        let dt_s = (entries[i].0 - entries[prev].0) as f64 / 1_000_000.0;
+        if dt_s > 1e-6 && dt_s < 0.25 {
+            let sv = (entries[prev].1.inverse() * entries[i].1).scaled_axis();
+            if sv.x.is_finite() && sv.y.is_finite() && sv.z.is_finite() {
+                wx.push(sv.x / dt_s);
+                wy.push(sv.y / dt_s);
+                wz.push(sv.z / dt_s);
+            }
+        }
+        i += stride;
+    }
+    if wx.is_empty() {
+        return None;
+    }
+    Some([median_f64(&mut wx), median_f64(&mut wy), median_f64(&mut wz)])
+}
+
+/// Applies physically exact local-window quaternion step-removal + exponential AHRS unwind
+/// ONLY inside active (non-excluded) spike + tail windows.
+///
+/// For each spike:
+/// 1. Brackets the impulse core (expanding dynamically up to ±70 ms to capture tight multi-impulse
+///    I469D bursts like DJI O4P yaw clusters).
+/// 2. Estimates clean baseline angular velocity `ω_base` (rad/s) from pre- and post-flanks on the
+///    live `entries` array so overlapping tails compose cleanly.
+/// 3. Computes expected clean orientation `q_expected_t1 = q0 * exp(ω_base * dt_core)` and the
+///    world-frame glitch step error `q_err_world = q1 * q_expected_t1.inverse()`.
+/// 4. Replaces `[t_start, t_end]` with `q0 * exp(ω_base * dt_k)` — removing 100% of the step jump
+///    with exact C0 continuity at both `q0` and `q_expected_t1`.
+/// 5. Unwinds `q_err_world.inverse()` exponentially over `[t_end, t_end + T_tail]` by left-multiplying
+///    `entries[k].1 = I.slerp(&q_err_world.inverse(), decay) * entries[k].1`, which cancels the
+///    rigid-body gyro impulse exactly even across large 3D camera rotations and guarantees zero
+///    global drift outside the window.
+fn apply_local_quaternion_scrub(
+    orig_quats: &TimeQuat,
+    omega_200hz: &[(f64, [f64; 3])],
+    report: &o4_scrubber::O4ScrubReport,
+    remove_tail: bool,
+) -> TimeQuat {
+    let mut active_spikes: Vec<&o4_scrubber::O4SpikeDetail> =
+        report.spikes.iter().filter(|s| !s.excluded).collect();
+    if orig_quats.len() < 4 || active_spikes.is_empty() {
+        return orig_quats.clone();
+    }
+    active_spikes.sort_by(|a, b| a.timestamp_ms.total_cmp(&b.timestamp_ms));
+
+    let est_hz = estimate_quat_sample_rate_hz(orig_quats);
+    let stride = if est_hz > 250.0 {
+        ((est_hz / 200.0).round() as usize).max(1)
+    } else {
+        1
+    };
+
+    let mut entries: Vec<(i64, Quat64)> = orig_quats.iter().map(|(&t, &q)| (t, q)).collect();
+    let n = entries.len();
+    let q_ident = Quat64::identity();
+    let deg_to_rad = std::f64::consts::PI / 180.0;
+
+    for sp in active_spikes {
+        let axis_idx = match sp.axis.as_str() {
+            "pitch" => 0usize,
+            "roll" => 1usize,
+            _ => 2usize,
+        };
+
+        // 1. Dynamically bracket multi-impulse bursts within ±70 ms around `sp.timestamp_ms`
+        let mut core_start_ms = sp.timestamp_ms - 15.0;
+        let mut core_end_ms = sp.timestamp_ms + 45.0;
+        if omega_200hz.len() >= 16 {
+            let pre_lo = omega_200hz.partition_point(|s| s.0 < sp.timestamp_ms - 220.0);
+            let pre_hi = omega_200hz.partition_point(|s| s.0 < sp.timestamp_ms - 75.0);
+            let post_lo = omega_200hz.partition_point(|s| s.0 < sp.timestamp_ms + 75.0);
+            let post_hi = omega_200hz.partition_point(|s| s.0 < sp.timestamp_ms + 220.0);
+            let mut flank_vals = Vec::with_capacity(64);
+            for s in &omega_200hz[pre_lo..pre_hi.min(omega_200hz.len())] {
+                if s.1[axis_idx].is_finite() {
+                    flank_vals.push(s.1[axis_idx]);
+                }
+            }
+            for s in &omega_200hz[post_lo.min(omega_200hz.len())..post_hi.min(omega_200hz.len())] {
+                if s.1[axis_idx].is_finite() {
+                    flank_vals.push(s.1[axis_idx]);
+                }
+            }
+            if !flank_vals.is_empty() {
+                let flank_med = median_f64(&mut flank_vals);
+                let burst_lo = omega_200hz.partition_point(|s| s.0 < sp.timestamp_ms - 70.0);
+                let burst_hi = omega_200hz
+                    .partition_point(|s| s.0 <= sp.timestamp_ms + 70.0)
+                    .min(omega_200hz.len());
+                let burst_thresh = (sp.peak_jump_degs * 0.30).clamp(35.0, 80.0);
+                let mut first_burst_ms: Option<f64> = None;
+                let mut last_burst_ms: Option<f64> = None;
+                for s in &omega_200hz[burst_lo..burst_hi] {
+                    if (s.1[axis_idx] - flank_med).abs() >= burst_thresh {
+                        if first_burst_ms.is_none() {
+                            first_burst_ms = Some(s.0);
+                        }
+                        last_burst_ms = Some(s.0);
+                    }
+                }
+                if let (Some(fb), Some(lb)) = (first_burst_ms, last_burst_ms) {
+                    core_start_ms = core_start_ms.min(fb - 10.0);
+                    core_end_ms = core_end_ms.max(lb + 15.0);
+                }
+            }
+        }
+
+        let t_start_us = (core_start_ms * 1000.0).round() as i64;
+        let t_end_us = (core_end_ms * 1000.0).round() as i64;
+        let i0 = entries.partition_point(|&(t, _)| t < t_start_us).min(n - 1);
+        let i1 = entries.partition_point(|&(t, _)| t < t_end_us).min(n - 1);
+        if i1 <= i0 + 1 {
+            continue;
+        }
+
+        // 2. Estimate clean baseline angular velocity ω_base (rad/s) from live pre- and post-flanks
+        let w_pre = estimate_flank_omega_rads(
+            &entries,
+            entries[i0].0 - 150_000,
+            entries[i0].0 - 10_000,
+            stride,
+        );
+        let w_post = estimate_flank_omega_rads(
+            &entries,
+            entries[i1].0 + 10_000,
+            entries[i1].0 + 150_000,
+            stride,
+        );
+
+        let mut w_base = [0.0f64; 3];
+        for ax in 0..3 {
+            w_base[ax] = match (w_pre, w_post) {
+                (Some(pre), Some(post)) => {
+                    let diff_rads = (post[ax] - pre[ax]).abs();
+                    if ax == axis_idx && sp.tail_amplitude_degs.abs() > 1.0 {
+                        // Prefer pre-flank on the affected axis when a post-spike bias tail is present.
+                        pre[ax]
+                    } else if diff_rads < 40.0 * deg_to_rad {
+                        0.5 * (pre[ax] + post[ax])
+                    } else {
+                        pre[ax]
+                    }
+                }
+                (Some(pre), None) => pre[ax],
+                (None, Some(post)) => post[ax],
+                (None, None) => 0.0,
+            };
+        }
+
+        // 3. Expected clean orientation at i1 & single-axis body-frame glitch step error
+        // Projecting onto ONLY `axis_idx` preserves 100% of real camera motion on the other 2 axes
+        // even during aggressive multi-axis FPV maneuvers.
+        let q0 = entries[i0].1;
+        let q1 = entries[i1].1;
+        let dt_core_s = ((entries[i1].0 - entries[i0].0) as f64 / 1_000_000.0).max(1e-6);
+        let mut sv_proto = q0.scaled_axis();
+        sv_proto.x = w_base[0] * dt_core_s;
+        sv_proto.y = w_base[1] * dt_core_s;
+        sv_proto.z = w_base[2] * dt_core_s;
+        let q_expected_t1 = q0 * Quat64::from_scaled_axis(sv_proto);
+
+        let mut q_err_body = q_expected_t1.inverse() * q1;
+        if q_err_body.scalar() < 0.0 {
+            q_err_body = Quat64::new_unchecked(-q_err_body.into_inner());
+        }
+        let err_axis_vec = q_err_body.scaled_axis();
+        let step_rad = match axis_idx {
+            0 => err_axis_vec.x,
+            1 => err_axis_vec.y,
+            _ => err_axis_vec.z,
+        };
+        // Guard against real rapid FPV stick flips: an I469D impulse step over a 60-120 ms core
+        // is typically 0.5°–6° (never > 12°). Skip if the step exceeds physical glitch bounds.
+        if !step_rad.is_finite() || step_rad.abs() > 12.0 * deg_to_rad {
+            continue;
+        }
+
+        sv_proto.x = if axis_idx == 0 { step_rad } else { 0.0 };
+        sv_proto.y = if axis_idx == 1 { step_rad } else { 0.0 };
+        sv_proto.z = if axis_idx == 2 { step_rad } else { 0.0 };
+        let q_err_axis_body = Quat64::from_scaled_axis(sv_proto);
+
+        // Clean orientation at i1 removes ONLY the single-axis glitch step while keeping the
+        // other 2 axes' true end-to-end orientation untouched.
+        let q_clean_t1 = q1 * q_err_axis_body.inverse();
+        let mut q_err_world_inv = q_clean_t1 * q1.inverse();
+        if q_err_world_inv.scalar() < 0.0 {
+            q_err_world_inv = Quat64::new_unchecked(-q_err_world_inv.into_inner());
+        }
+
+        // 4. Replace core [i0 + 1..=i1] with smooth geodesic from q0 to q_clean_t1 (exact C0 at i0 and i1)
+        let span_us = (entries[i1].0 - entries[i0].0).max(1) as f64;
+        for k in (i0 + 1)..=i1 {
+            let frac = ((entries[k].0 - entries[i0].0) as f64 / span_us).clamp(0.0, 1.0);
+            entries[k].1 = q0.slerp(&q_clean_t1, frac);
+            entries[k].1.renormalize();
+        }
+
+        // 5. Exponentially unwind q_err_world across [i1 + 1..=j1] (exact C0 continuity at i1, zero drift at j1)
+        let (tau_s, tail_dur_s) = if remove_tail {
+            let tau = if sp.tail_tau_ms > 200.0 {
+                sp.tail_tau_ms / 1000.0
+            } else {
+                3.2
+            };
+            (tau, (3.5 * tau).min(12.0))
+        } else {
+            // Smooth short blend when tail removal is disabled so there is never a hard step cliff at t1.
+            (0.25, 0.4)
+        };
+
+        let tail_end_us = entries[i1].0 + (tail_dur_s * 1_000_000.0).round() as i64;
+        let j1 = entries.partition_point(|&(t, _)| t < tail_end_us).min(n - 1);
+        if j1 > i1 {
+            let total_s = ((entries[j1].0 - entries[i1].0) as f64 / 1_000_000.0).max(1e-6);
+            let e_end = (-total_s / tau_s).exp();
+            let denom = (1.0 - e_end).max(1e-9);
+            for k in (i1 + 1)..=j1 {
+                let dt_s = ((entries[k].0 - entries[i1].0) as f64 / 1_000_000.0).max(0.0);
+                let e_t = (-dt_s / tau_s).exp();
+                let decay = ((e_t - e_end) / denom).clamp(0.0, 1.0);
+                let corr = q_ident.slerp(&q_err_world_inv, decay);
+                entries[k].1 = corr * entries[k].1;
+                entries[k].1.renormalize();
+            }
+        }
+    }
+
+    entries.into_iter().collect()
+}
+
+fn sample_series_nearest_4(series: &[(f64, [f64; 4])], t_ms: f64) -> [f64; 4] {
+    if series.is_empty() {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let idx = series.partition_point(|p| p.0 < t_ms);
+    if idx == 0 {
+        series[0].1
+    } else if idx >= series.len() {
+        series[series.len() - 1].1
+    } else {
+        let p0 = series[idx - 1];
+        let p1 = series[idx];
+        if (t_ms - p0.0).abs() <= (p1.0 - t_ms).abs() {
+            p0.1
+        } else {
+            p1.1
+        }
+    }
+}
+
+fn sample_scalar_nearest(series: &[(f64, f64)], t_ms: f64) -> f64 {
+    if series.is_empty() {
+        return 0.0;
+    }
+    let idx = series.partition_point(|p| p.0 < t_ms);
+    if idx == 0 {
+        series[0].1
+    } else if idx >= series.len() {
+        series[series.len() - 1].1
+    } else {
+        let p0 = series[idx - 1];
+        let p1 = series[idx];
+        if (t_ms - p0.0).abs() <= (p1.0 - t_ms).abs() {
+            p0.1
+        } else {
+            p1.1
+        }
+    }
 }
 
 fn sample_series_nearest(series: &[(f64, [f32; 3])], t_ms: f64) -> [f32; 3] {
@@ -890,14 +1366,21 @@ pub struct GyrofluxWasmEngine {
     lens_summaries: Vec<LensProfileSummary>,
     lens_profiles: HashMap<String, LensProfile>,
     raw_imu_backup: Vec<TimeIMU>,
+    orig_quaternions_backup: TimeQuat,
     original_integration_method: usize,
     user_set_integration_method: bool,
     spike_timestamps_ms: Vec<f64>,
     suspected_o4: bool,
     o4_scrub_applied: bool,
+    last_o4_report: o4_scrubber::O4ScrubReport,
+    is_external_gyro: bool,
+    has_custom_lens_override: bool,
+    last_sample_rate_hz: f64,
     has_embedded_gyro: bool,
     cached_compute_params: Option<ComputeParams>,
     active_auto_sync: Option<ActiveAutoSync>,
+    active_optical_session: Option<OpticalPairSession>,
+    optical_measurements: Option<OpticalMeasurements>,
 }
 
 impl Default for GyrofluxWasmEngine {
@@ -919,14 +1402,21 @@ impl GyrofluxWasmEngine {
             lens_summaries: Vec::new(),
             lens_profiles: HashMap::new(),
             raw_imu_backup: Vec::new(),
+            orig_quaternions_backup: TimeQuat::new(),
             original_integration_method: 2,
             user_set_integration_method: false,
             spike_timestamps_ms: Vec::new(),
             suspected_o4: false,
             o4_scrub_applied: false,
+            last_o4_report: o4_scrubber::O4ScrubReport::default(),
+            is_external_gyro: false,
+            has_custom_lens_override: false,
+            last_sample_rate_hz: 0.0,
             has_embedded_gyro: false,
             cached_compute_params: None,
             active_auto_sync: None,
+            active_optical_session: None,
+            optical_measurements: None,
         };
         engine.apply_params_to_mgr();
         engine
@@ -1062,13 +1552,24 @@ impl GyrofluxWasmEngine {
         }
         self.mgr.input_file.write().url = filename.clone();
 
-        // Reset gyro/O4 state for the new video.
+        // Reset gyro/O4/lens/embedded-readout state for the new video.
+        *self.mgr.lens.write() = LensProfile::default();
         self.raw_imu_backup.clear();
+        self.orig_quaternions_backup.clear();
         self.user_set_integration_method = false;
         self.spike_timestamps_ms.clear();
         self.suspected_o4 = false;
         self.o4_scrub_applied = false;
+        self.last_o4_report = o4_scrubber::O4ScrubReport::default();
+        self.is_external_gyro = false;
+        self.has_custom_lens_override = false;
+        self.last_sample_rate_hz = 0.0;
         self.has_embedded_gyro = false;
+        self.active_optical_session = None;
+        self.optical_measurements = None;
+        self.mgr.gyro.write().optical_correction = None;
+        self.params.frame_readout_time_ms = 0.0;
+        self.params.frame_readout_direction = "top_to_bottom".to_string();
 
         let mut reader = reader::JsFileReader::new(file)?;
         let load_res = self.mgr.load_gyro_data(
@@ -1115,14 +1616,95 @@ impl GyrofluxWasmEngine {
                     .clone()
             });
 
-        if let Some(ref cam_id) = camera_id_str {
-            if !cam_id.is_empty() && self.mgr.lens_profile_db.read().contains_id(cam_id) {
-                let _ = self.mgr.load_lens_profile(cam_id);
+        let has_builtin_lens = {
+            let lens = self.mgr.lens.read();
+            !lens.fisheye_params.camera_matrix.is_empty() || lens.calib_dimension.w > 0
+        };
+        if !has_builtin_lens {
+            if let Some(ref cam_id) = camera_id_str {
+                if !cam_id.is_empty() && self.mgr.lens_profile_db.read().contains_id(cam_id) {
+                    let _ = self.mgr.load_lens_profile(cam_id);
+                }
             }
         }
 
+        // Preserve embedded rolling-shutter readout time/direction from metadata or autoloaded lens
+        // BEFORE apply_params_to_mgr writes self.params back into self.mgr.params.
+        self.sync_embedded_metadata_to_params();
         self.apply_params_to_mgr();
         self.recompute_internal();
+
+        let (has_embedded_lens, active_lens_profile) = {
+            let lens = self.mgr.lens.read();
+            let loaded = !lens.fisheye_params.camera_matrix.is_empty() || lens.calib_dimension.w > 0;
+            let summary = if loaded {
+                let brand = if !lens.camera_brand.is_empty() {
+                    lens.camera_brand.clone()
+                } else {
+                    self.mgr
+                        .camera_id
+                        .read()
+                        .as_ref()
+                        .map(|c| c.brand.clone())
+                        .unwrap_or_default()
+                };
+                let model = if !lens.camera_model.is_empty() {
+                    lens.camera_model.clone()
+                } else {
+                    camera_model.clone().unwrap_or_default()
+                };
+                let ratio = format_aspect_ratio(lens.calib_dimension.w, lens.calib_dimension.h);
+                let is_embedded = has_builtin_lens && lens.identifier.is_empty();
+                let id = if !lens.identifier.is_empty() {
+                    lens.identifier.clone()
+                } else {
+                    "__embedded__".to_string()
+                };
+                let display_name = if is_embedded {
+                    let label_cam = if !brand.is_empty()
+                        && !model.is_empty()
+                        && !model
+                            .to_ascii_lowercase()
+                            .starts_with(&brand.to_ascii_lowercase())
+                    {
+                        format!("{brand} {model}")
+                    } else if !model.is_empty() {
+                        model.clone()
+                    } else {
+                        "Camera".to_string()
+                    };
+                    if lens.calib_dimension.w > 0 && lens.calib_dimension.h > 0 {
+                        format!(
+                            "{label_cam} · {}×{} (Embedded)",
+                            lens.calib_dimension.w, lens.calib_dimension.h
+                        )
+                    } else {
+                        format!("{label_cam} (Embedded)")
+                    }
+                } else {
+                    let dn = lens.get_display_name();
+                    if !dn.is_empty() { dn } else { lens.get_name() }
+                };
+                Some(LensProfileSummary {
+                    identifier: id,
+                    display_name,
+                    camera_brand: brand,
+                    camera_model: model,
+                    lens_model: if !lens.lens_model.is_empty() {
+                        lens.lens_model.clone()
+                    } else if is_embedded {
+                        "Embedded calibration".to_string()
+                    } else {
+                        String::new()
+                    },
+                    aspect_ratio: ratio,
+                    is_official: lens.official || is_embedded,
+                })
+            } else {
+                None
+            };
+            (loaded && !self.has_custom_lens_override, summary)
+        };
 
         let summary = VideoSummary {
             filename,
@@ -1137,6 +1719,11 @@ impl GyrofluxWasmEngine {
             has_embedded_gyro: self.has_embedded_gyro,
             suspected_o4_i469d: self.suspected_o4,
             o4_spikes_detected: self.spike_timestamps_ms.len(),
+            frame_readout_time_ms: Some(self.params.frame_readout_time_ms),
+            frame_readout_direction: Some(self.params.frame_readout_direction.clone()),
+            integration_method: Some(self.params.integration_method.clone()),
+            has_embedded_lens: Some(has_embedded_lens),
+            active_lens_profile,
         };
 
         serde_wasm_bindgen::to_value(&summary).map_err(|e| js_err(e.to_string()))
@@ -1148,6 +1735,10 @@ impl GyrofluxWasmEngine {
         let filename = file.name();
         let size_bytes = file.size().max(0.0) as u64;
         let mut reader = reader::JsFileReader::new(file)?;
+
+        self.active_optical_session = None;
+        self.optical_measurements = None;
+        self.mgr.gyro.write().optical_correction = None;
 
         self.mgr
             .load_gyro_data(
@@ -1161,6 +1752,7 @@ impl GyrofluxWasmEngine {
             )
             .map_err(|e| js_err(format!("Failed to load external gyro {filename}: {e}")))?;
 
+        self.is_external_gyro = true;
         self.has_embedded_gyro = self.snapshot_raw_imu_and_detect_o4();
         self.apply_params_to_mgr();
         self.recompute_internal();
@@ -1225,7 +1817,19 @@ impl GyrofluxWasmEngine {
         if size.0 > 0 && size.1 > 0 {
             adapted.adapt_to_video(size, fps, &camera_id);
         }
+        let lens_readout = (adapted.frame_readout_time, adapted.frame_readout_direction);
         *self.mgr.lens.write() = adapted;
+        self.has_custom_lens_override = true;
+        if let Some(rt) = lens_readout.0 {
+            if rt.is_finite() && rt > 0.0 {
+                self.params.frame_readout_time_ms = rt;
+                self.mgr.params.write().frame_readout_time = rt;
+            }
+        }
+        if let Some(rd) = lens_readout.1 {
+            self.params.frame_readout_direction = readout_direction_to_str(rd).to_string();
+            self.mgr.params.write().frame_readout_direction = rd;
+        }
 
         self.mgr.invalidate_smoothing();
         self.mgr.invalidate_zooming();
@@ -1242,47 +1846,22 @@ impl GyrofluxWasmEngine {
     /// Clears the active lens profile back to default and recomputes.
     pub fn clear_lens_profile(&mut self) -> Result<(), JsValue> {
         *self.mgr.lens.write() = LensProfile::default();
+        self.has_custom_lens_override = false;
         self.mgr.invalidate_smoothing();
         self.mgr.invalidate_zooming();
         self.recompute_internal();
         Ok(())
     }
 
+    /// Returns specialized DJI O4 / O4 Pro diagnostics, spike list, and RMS scrub metrics.
+    pub fn get_o4_diagnostics(&self) -> Result<JsValue, JsValue> {
+        let diag = self.get_o4_diagnostics_native();
+        serde_wasm_bindgen::to_value(&diag).map_err(|e| js_err(e.to_string()))
+    }
+
     /// Merges a JSON patch into stabilization params, recomputes, and returns `{ params, chart }`.
     pub fn update_params(&mut self, patch_json: &str) -> Result<JsValue, JsValue> {
-        let prev_imu_key = self.params.imu_processing_key();
-        let prev_offset = self.params.gyro_offset_ms;
-        let patch: StabilizationParamsPatch =
-            serde_json::from_str(patch_json).map_err(|e| js_err(format!("Invalid params patch JSON: {e}")))?;
-        let integration_touched = patch.integration_method.is_some();
-        self.params.apply_patch(patch);
-
-        if integration_touched {
-            self.user_set_integration_method = true;
-        }
-        let next_imu_key = self.params.imu_processing_key();
-        let offset_changed = (prev_offset - self.params.gyro_offset_ms).abs() > 1e-9;
-
-        self.apply_params_to_mgr();
-
-        if offset_changed {
-            let mut gyro = self.mgr.gyro.write();
-            gyro.clear_offsets();
-            if self.params.gyro_offset_ms.abs() > 1e-6 {
-                gyro.set_offset(0, self.params.gyro_offset_ms);
-            }
-            drop(gyro);
-            self.mgr.invalidate_smoothing();
-            self.mgr.invalidate_zooming();
-        }
-
-        if prev_imu_key != next_imu_key && (!self.raw_imu_backup.is_empty() || !self.mgr.gyro.read().quaternions.is_empty()) {
-            self.reprocess_raw_imu();
-        }
-
-        self.recompute_internal();
-
-        let chart = self.build_chart_data();
+        let chart = self.update_params_native(patch_json).map_err(js_err)?;
         let params_val = serde_wasm_bindgen::to_value(&self.params).map_err(|e| js_err(e.to_string()))?;
         let chart_obj = chart_to_js(&chart);
 
@@ -1478,10 +2057,126 @@ impl GyrofluxWasmEngine {
         self.set_sync_point_offset_native(timestamp_ms, offset_ms)
             .map_err(js_err)
     }
+
+    /// Starts a streaming pure-Rust Optical Correction session for tracked `(tracked_w, tracked_h)` frames.
+    pub fn begin_optical_correction(
+        &mut self,
+        tracked_w: u32,
+        tracked_h: u32,
+        trim_start_ms: f64,
+        trim_end_ms: f64,
+    ) -> Result<(), JsValue> {
+        self.begin_optical_correction_native(tracked_w, tracked_h, trim_start_ms, trim_end_ms)
+            .map_err(js_err)
+    }
+
+    /// Feeds one tracked frame pair (`ids[i]` -> `[ax, ay, bx, by]` in `coords[i*4..i*4+4]`).
+    pub fn feed_optical_pair(
+        &mut self,
+        frame_a: u32,
+        ts_a_ms: f64,
+        frame_b: u32,
+        ts_b_ms: f64,
+        ids: &[u32],
+        coords: &[f32],
+    ) -> Result<(), JsValue> {
+        self.feed_optical_pair_native(frame_a, ts_a_ms, frame_b, ts_b_ms, ids, coords)
+            .map_err(js_err)
+    }
+
+    /// Finishes the active Optical Correction session, fits the spline, installs it, and returns `{ info, chart }`.
+    pub fn finish_optical_correction(
+        &mut self,
+        strength: f64,
+        per_frame: bool,
+    ) -> Result<JsValue, JsValue> {
+        let (info, chart) = self
+            .finish_optical_correction_native(strength, per_frame)
+            .map_err(js_err)?;
+        optical_result_to_js(&info, &chart)
+    }
+
+    /// Updates Optical Correction enabled/strength/perFrame, refitting from cached measurements when needed, and returns `{ info, chart }`.
+    pub fn update_optical_correction(
+        &mut self,
+        enabled: bool,
+        strength: f64,
+        per_frame: bool,
+    ) -> Result<JsValue, JsValue> {
+        let (info, chart) = self
+            .update_optical_correction_native(enabled, strength, per_frame)
+            .map_err(js_err)?;
+        optical_result_to_js(&info, &chart)
+    }
+
+    /// Clears the active Optical Correction and cached measurements, recomputes, and returns `{ info, chart }`.
+    pub fn clear_optical_correction(&mut self) -> Result<JsValue, JsValue> {
+        let (info, chart) = self.clear_optical_correction_native();
+        optical_result_to_js(&info, &chart)
+    }
+
+    /// Returns the live Optical Correction state (`OpticalCorrectionInfo`).
+    pub fn get_optical_correction_info(&self) -> Result<JsValue, JsValue> {
+        let info = self.get_optical_correction_info_native();
+        serde_wasm_bindgen::to_value(&info).map_err(|e| js_err(e.to_string()))
+    }
 }
 
 // Pure-Rust helpers usable from host unit tests too.
 impl GyrofluxWasmEngine {
+    fn update_params_native(&mut self, patch_json: &str) -> Result<ChartBuffers, String> {
+        let prev_imu_key = self.params.imu_processing_key();
+        let prev_offset = self.params.gyro_offset_ms;
+        let patch: StabilizationParamsPatch =
+            serde_json::from_str(patch_json).map_err(|e| format!("Invalid params patch JSON: {e}"))?;
+
+        let is_quaternion_only =
+            self.raw_imu_backup.is_empty() && !self.orig_quaternions_backup.is_empty();
+        let integration_touched = !is_quaternion_only
+            && patch
+                .integration_method
+                .as_deref()
+                .is_some_and(|m| m != self.params.integration_method);
+
+        self.params.apply_patch(patch);
+
+        if is_quaternion_only {
+            // Quaternion-only clips (e.g. DJI O4 / O4 Pro djmd) have no raw IMU stream:
+            // never switch to raw-IMU integrators 1..=6 (which would wipe out quaternions).
+            self.params.integration_method = "none".to_string();
+            self.user_set_integration_method = false;
+        } else if integration_touched {
+            self.user_set_integration_method = true;
+        }
+
+        let next_imu_key = self.params.imu_processing_key();
+        let offset_changed = (prev_offset - self.params.gyro_offset_ms).abs() > 1e-9;
+
+        self.apply_params_to_mgr();
+
+        if offset_changed {
+            let mut gyro = self.mgr.gyro.write();
+            gyro.clear_offsets();
+            if self.params.gyro_offset_ms.abs() > 1e-6 {
+                gyro.set_offset(0, self.params.gyro_offset_ms);
+            }
+            drop(gyro);
+            self.mgr.invalidate_smoothing();
+            self.mgr.invalidate_zooming();
+        }
+
+        if prev_imu_key != next_imu_key
+            && (!self.raw_imu_backup.is_empty()
+                || !self.orig_quaternions_backup.is_empty()
+                || !self.mgr.gyro.read().quaternions.is_empty())
+        {
+            self.reprocess_raw_imu();
+        }
+
+        self.recompute_internal();
+        Ok(self.build_chart_data())
+    }
+
     fn begin_auto_sync_native(
         &mut self,
         settings_json: &str,
@@ -1747,6 +2442,222 @@ impl GyrofluxWasmEngine {
         self.recompute_internal();
         Ok(())
     }
+
+    fn fit_optical_correction_from_mgr(
+        mgr: &StabilizationManager,
+        measurements: &OpticalMeasurements,
+        settings: &OpticalCorrectionSettings,
+    ) -> Result<OpticalCorrection, String> {
+        match MeasuredParts::of(&measurement_params(mgr)) {
+            Some(parts) => gyroflow_core::gyro_source::optical_correction::solve_parts(
+                measurements,
+                settings,
+                &parts,
+            ),
+            None => optical_motion::solve(measurements, settings),
+        }
+    }
+
+    fn begin_optical_correction_native(
+        &mut self,
+        tracked_w: u32,
+        tracked_h: u32,
+        _trim_start_ms: f64,
+        _trim_end_ms: f64,
+    ) -> Result<(), String> {
+        let session = OpticalPairSession::new(&self.mgr, (tracked_w, tracked_h), TrackingMethod::Klt)?;
+        self.active_optical_session = Some(session);
+        Ok(())
+    }
+
+    fn feed_optical_pair_native(
+        &mut self,
+        frame_a: u32,
+        ts_a_ms: f64,
+        frame_b: u32,
+        ts_b_ms: f64,
+        ids: &[u32],
+        coords: &[f32],
+    ) -> Result<(), String> {
+        let session = self
+            .active_optical_session
+            .as_mut()
+            .ok_or_else(|| "No active optical correction session; call begin_optical_correction first".to_string())?;
+        if !ts_a_ms.is_finite() || !ts_b_ms.is_finite() {
+            return Err("Optical pair timestamps must be finite".to_string());
+        }
+        let needed = ids
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| "Optical observation count overflow".to_string())?;
+        if coords.len() < needed {
+            return Err(format!(
+                "Optical coords buffer too small: got {} floats, expected at least {} for {} ids",
+                coords.len(),
+                needed,
+                ids.len()
+            ));
+        }
+        let mut obs = Vec::with_capacity(ids.len());
+        for (i, &id) in ids.iter().enumerate() {
+            let base = i * 4;
+            let ax = coords[base];
+            let ay = coords[base + 1];
+            let bx = coords[base + 2];
+            let by = coords[base + 3];
+            if ax.is_finite() && ay.is_finite() && bx.is_finite() && by.is_finite() {
+                obs.push(Observation {
+                    id,
+                    a: [ax, ay],
+                    b: [bx, by],
+                });
+            }
+        }
+        session.push_pair(frame_a as usize, ts_a_ms, frame_b as usize, ts_b_ms, obs);
+        Ok(())
+    }
+
+    fn finish_optical_correction_native(
+        &mut self,
+        strength: f64,
+        per_frame: bool,
+    ) -> Result<(OpticalCorrectionInfo, ChartBuffers), String> {
+        let session = self
+            .active_optical_session
+            .take()
+            .ok_or_else(|| "No active optical correction session; call begin_optical_correction first".to_string())?;
+        let measurements = session.finish()?;
+        let settings = OpticalCorrectionSettings {
+            strength: if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.5 },
+            per_frame,
+        };
+        *self.mgr.optical_settings.write() = settings;
+        let mut correction = Self::fit_optical_correction_from_mgr(&self.mgr, &measurements, &settings)?;
+        correction.enabled = true;
+        self.optical_measurements = Some(measurements);
+
+        let context = context_checksum(&measurement_params(&self.mgr));
+        {
+            let mut gyro = self.mgr.gyro.write();
+            gyro.optical_context = context;
+            gyro.optical_correction = Some(Arc::new(correction));
+            gyro.integrate();
+        }
+        self.mgr.invalidate_smoothing();
+        self.mgr.invalidate_zooming();
+        self.recompute_internal();
+
+        Ok((self.get_optical_correction_info_native(), self.build_chart_data()))
+    }
+
+    fn update_optical_correction_native(
+        &mut self,
+        enabled: bool,
+        strength: f64,
+        per_frame: bool,
+    ) -> Result<(OpticalCorrectionInfo, ChartBuffers), String> {
+        let settings = OpticalCorrectionSettings {
+            strength: if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.5 },
+            per_frame,
+        };
+        *self.mgr.optical_settings.write() = settings;
+
+        let needs_refit = {
+            let gyro = self.mgr.gyro.read();
+            match gyro.optical_correction.as_ref() {
+                Some(c) => c.settings != settings,
+                None => self.optical_measurements.is_some(),
+            }
+        };
+
+        let context = context_checksum(&measurement_params(&self.mgr));
+        let mut changed = false;
+
+        if needs_refit {
+            if let Some(ref measurements) = self.optical_measurements {
+                let mut correction = Self::fit_optical_correction_from_mgr(&self.mgr, measurements, &settings)?;
+                correction.enabled = enabled;
+                let mut gyro = self.mgr.gyro.write();
+                gyro.optical_context = context;
+                gyro.optical_correction = Some(Arc::new(correction));
+                gyro.integrate();
+                changed = true;
+            }
+        }
+
+        if !changed {
+            let mut gyro = self.mgr.gyro.write();
+            if let Some(ref mut c) = gyro.optical_correction {
+                Arc::make_mut(c).enabled = enabled;
+                gyro.optical_context = context;
+                gyro.integrate();
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.mgr.invalidate_smoothing();
+            self.mgr.invalidate_zooming();
+            self.recompute_internal();
+        }
+
+        Ok((self.get_optical_correction_info_native(), self.build_chart_data()))
+    }
+
+    fn clear_optical_correction_native(&mut self) -> (OpticalCorrectionInfo, ChartBuffers) {
+        self.active_optical_session = None;
+        self.optical_measurements = None;
+        self.mgr.optical_generation.fetch_add(1, SeqCst);
+        {
+            let mut gyro = self.mgr.gyro.write();
+            gyro.optical_correction = None;
+            gyro.integrate();
+        }
+        self.mgr.invalidate_smoothing();
+        self.mgr.invalidate_zooming();
+        self.recompute_internal();
+        (self.get_optical_correction_info_native(), self.build_chart_data())
+    }
+
+    fn get_optical_correction_info_native(&self) -> OpticalCorrectionInfo {
+        let gyro = self.mgr.gyro.read();
+        let has_motion = gyro.has_motion();
+        match gyro.optical_correction.as_ref() {
+            Some(c) => {
+                let applied = gyro.optical_correction_applied && gyro.optical_correction_applies();
+                OpticalCorrectionInfo {
+                    available: true,
+                    has_correction: true,
+                    enabled: c.enabled,
+                    applied,
+                    stale: c.enabled && !applied,
+                    has_motion,
+                    strength: c.settings.strength,
+                    per_frame: c.settings.per_frame,
+                    frames: c.frames,
+                    measured_frames: c.measured_frames,
+                    rms_deg: if c.rms_deg.is_finite() { c.rms_deg } else { 0.0 },
+                }
+            }
+            None => {
+                let settings = *self.mgr.optical_settings.read();
+                OpticalCorrectionInfo {
+                    available: true,
+                    has_correction: false,
+                    enabled: false,
+                    applied: false,
+                    stale: false,
+                    has_motion,
+                    strength: settings.strength,
+                    per_frame: settings.per_frame,
+                    frames: 0,
+                    measured_frames: 0,
+                    rms_deg: 0.0,
+                }
+            }
+        }
+    }
+
     fn load_custom_lens_profile_native(&mut self, json_str: &str) -> Result<LensProfileSummary, JsValue> {
         let value: serde_json::Value = serde_json::from_str(json_str)
             .map_err(|e| js_err(format!("Invalid lens profile JSON: {e}")))?;
@@ -1804,7 +2715,19 @@ impl GyrofluxWasmEngine {
         } else {
             self.lens_summaries.insert(0, summary.clone());
         }
+        let lens_readout = (adapted.frame_readout_time, adapted.frame_readout_direction);
         *self.mgr.lens.write() = adapted;
+        self.has_custom_lens_override = true;
+        if let Some(rt) = lens_readout.0 {
+            if rt.is_finite() && rt > 0.0 {
+                self.params.frame_readout_time_ms = rt;
+                self.mgr.params.write().frame_readout_time = rt;
+            }
+        }
+        if let Some(rd) = lens_readout.1 {
+            self.params.frame_readout_direction = readout_direction_to_str(rd).to_string();
+            self.mgr.params.write().frame_readout_direction = rd;
+        }
 
         self.mgr.invalidate_smoothing();
         self.mgr.invalidate_zooming();
@@ -1812,28 +2735,190 @@ impl GyrofluxWasmEngine {
         Ok(summary)
     }
 
+    fn sync_embedded_metadata_to_params(&mut self) {
+        let (mut readout_ms, mut readout_dir) = {
+            let sp = self.mgr.params.read();
+            (sp.frame_readout_time, sp.frame_readout_direction)
+        };
+        if !readout_ms.is_finite() || readout_ms <= 0.0 {
+            let lens = self.mgr.lens.read();
+            if let Some(rt) = lens.frame_readout_time {
+                if rt.is_finite() && rt > 0.0 {
+                    readout_ms = rt;
+                }
+            }
+            if let Some(rd) = lens.frame_readout_direction {
+                readout_dir = rd;
+            }
+        }
+        if readout_ms.is_finite() && readout_ms > 0.0 {
+            self.params.frame_readout_time_ms = readout_ms;
+            self.params.frame_readout_direction = readout_direction_to_str(readout_dir).to_string();
+        }
+    }
+
+    fn build_o4_config(&self) -> o4_scrubber::O4ScrubConfig {
+        o4_scrubber::O4ScrubConfig {
+            sensitivity: o4_scrubber::O4ScrubSensitivity::from_str_lossy(&self.params.o4_scrub_sensitivity),
+            remove_tail: self.params.o4_remove_tail,
+            excluded_timestamps_ms: self.params.o4_excluded_spikes_ms.clone(),
+        }
+    }
+
+    fn get_o4_diagnostics_native(&self) -> O4Diagnostics {
+        let (cam_brand, cam_model) = {
+            let cid = self.mgr.camera_id.read();
+            cid.as_ref()
+                .map(|c| (c.brand.clone(), c.model.clone()))
+                .unwrap_or_default()
+        };
+        let detected_source = {
+            let gyro = self.mgr.gyro.read();
+            let fm = gyro.file_metadata.read();
+            fm.detected_source.clone()
+        };
+        let input_filename = self.mgr.input_file.read().url.clone();
+
+        let detected_unit: Option<String> = if !cam_model.is_empty() {
+            if cam_brand.eq_ignore_ascii_case("DJI") && cam_model.eq_ignore_ascii_case("O4P") {
+                Some("DJI O4 Air Unit Pro (O4P)".to_string())
+            } else if cam_brand.eq_ignore_ascii_case("DJI") && cam_model.eq_ignore_ascii_case("O4") {
+                Some("DJI O4 Air Unit (O4)".to_string())
+            } else if cam_brand.eq_ignore_ascii_case("DJI") && cam_model.eq_ignore_ascii_case("O4L") {
+                Some("DJI O4 Air Unit Lite (O4L)".to_string())
+            } else if !cam_brand.is_empty()
+                && !cam_model
+                    .to_ascii_lowercase()
+                    .starts_with(&cam_brand.to_ascii_lowercase())
+            {
+                Some(format!("{cam_brand} {cam_model}"))
+            } else {
+                Some(cam_model.clone())
+            }
+        } else {
+            detected_source.clone().filter(|s| !s.is_empty())
+        };
+
+        let hay = format!(
+            "{} {} {} {}",
+            cam_brand,
+            cam_model,
+            detected_source.as_deref().unwrap_or(""),
+            input_filename
+        )
+        .to_ascii_lowercase();
+        let is_dji_o4 = self.suspected_o4
+            || hay.contains("o4")
+            || hay.contains("air unit o4")
+            || hay.contains("o4 pro")
+            || hay.contains("o4 lite");
+
+        let lens_loaded = {
+            let lens = self.mgr.lens.read();
+            !lens.fisheye_params.camera_matrix.is_empty() || lens.calib_dimension.w > 0
+        };
+        let has_embedded_lens = lens_loaded && !self.has_custom_lens_override;
+        let lens_source_label = if lens_loaded {
+            if self.has_custom_lens_override {
+                "Custom / Mod profile".to_string()
+            } else {
+                "Embedded djmd".to_string()
+            }
+        } else {
+            "None".to_string()
+        };
+
+        let gyro_source_label = if !self.has_embedded_gyro {
+            "None".to_string()
+        } else if self.is_external_gyro {
+            "External Blackbox".to_string()
+        } else if self.o4_scrub_applied {
+            if !self.raw_imu_backup.is_empty() {
+                "VQF (scrubbed)".to_string()
+            } else {
+                "Onboard Quaternions (scrubbed)".to_string()
+            }
+        } else {
+            match self.mgr.gyro.read().integration_method {
+                0 => "Onboard Quaternions".to_string(),
+                1 => "Complementary (raw IMU)".to_string(),
+                2 => "VQF (raw IMU)".to_string(),
+                3 => "Simple Gyro (raw IMU)".to_string(),
+                4 => "Simple Gyro+Accel (raw IMU)".to_string(),
+                5 => "Mahony (raw IMU)".to_string(),
+                6 => "Madgwick (raw IMU)".to_string(),
+                _ => "VQF (raw IMU)".to_string(),
+            }
+        };
+
+        O4Diagnostics {
+            detected_unit,
+            is_dji_o4,
+            suspected_i469d: self.suspected_o4,
+            has_embedded_lens,
+            lens_source_label,
+            gyro_source_label,
+            is_external_gyro: self.is_external_gyro,
+            sample_rate_hz: self.last_sample_rate_hz,
+            scrub_applied: self.o4_scrub_applied,
+            active_scrubbed_count: self.last_o4_report.active_scrubbed_count,
+            pre_scrub_rms_degs: self.last_o4_report.pre_scrub_rms_degs,
+            post_scrub_rms_degs: self.last_o4_report.post_scrub_rms_degs,
+            rms_reduction_pct: self.last_o4_report.rms_reduction_pct,
+            spikes: self.last_o4_report.spikes.clone(),
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn snapshot_raw_imu_and_detect_o4(&mut self) -> bool {
-        let (backup, orig_method) = {
+        let (backup, orig_quats, orig_method) = {
             let gyro = self.mgr.gyro.read();
             let fm = gyro.file_metadata.read();
             let raw = gyro.raw_imu(&fm).clone();
-            (raw, gyro.integration_method)
+            let quats = if !fm.quaternions.is_empty() {
+                fm.quaternions.clone()
+            } else {
+                gyro.quaternions.as_ref().clone()
+            };
+            (raw, quats, gyro.integration_method)
         };
-        let has_data = !backup.is_empty() || !self.mgr.gyro.read().quaternions.is_empty();
+        let has_data = !backup.is_empty() || !orig_quats.is_empty();
         self.raw_imu_backup = backup;
+        self.orig_quaternions_backup = orig_quats;
         self.original_integration_method = orig_method;
+        if self.raw_imu_backup.is_empty() && !self.orig_quaternions_backup.is_empty() {
+            self.params.integration_method = "none".to_string();
+            self.user_set_integration_method = false;
+        }
 
-        let samples: Vec<(f64, [f64; 3])> = self
-            .raw_imu_backup
-            .iter()
-            .filter_map(|s| s.gyro.map(|g| (s.timestamp_ms, g)))
-            .collect();
+        let (samples, sample_rate_hz): (Vec<(f64, [f64; 3])>, f64) =
+            if !self.raw_imu_backup.is_empty() {
+                let s: Vec<(f64, [f64; 3])> = self
+                    .raw_imu_backup
+                    .iter()
+                    .filter_map(|s| s.gyro.map(|g| (s.timestamp_ms, g)))
+                    .collect();
+                let hz = o4_scrubber::estimate_sample_rate_hz(&s);
+                (s, hz)
+            } else if !self.orig_quaternions_backup.is_empty() {
+                let hz = estimate_quat_sample_rate_hz(&self.orig_quaternions_backup);
+                let s = compute_quat_detection_omega_200hz(&self.orig_quaternions_backup);
+                (s, hz)
+            } else {
+                (Vec::new(), 0.0)
+            };
 
-        let report = o4_scrubber::detect_o4_spikes(&samples);
+        self.last_sample_rate_hz = sample_rate_hz;
+
+        let config = self.build_o4_config();
+        let report = o4_scrubber::detect_o4_spikes_with_config(&samples, &config);
         self.suspected_o4 = report.suspected_o4;
-        self.spike_timestamps_ms = report.spike_timestamps_ms;
+        self.spike_timestamps_ms = report.spike_timestamps_ms.clone();
+        self.last_o4_report = report;
         self.o4_scrub_applied = false;
 
+        // Sync embedded frame_readout_time / direction BEFORE apply_params_to_mgr overwrites mgr.params!
+        self.sync_embedded_metadata_to_params();
         self.apply_params_to_mgr();
         let has_imu_transforms = self.mgr.gyro.read().imu_transforms.has_any();
         if (self.params.o4_gyro_scrub_enabled && self.suspected_o4) || has_imu_transforms || self.user_set_integration_method {
@@ -1844,6 +2929,50 @@ impl GyrofluxWasmEngine {
 
     fn reprocess_raw_imu(&mut self) {
         if self.raw_imu_backup.is_empty() {
+            if !self.orig_quaternions_backup.is_empty() {
+                let mut omega_samples = compute_quat_detection_omega_200hz(&self.orig_quaternions_backup);
+                let omega_unscrubbed = omega_samples.clone();
+                let config = self.build_o4_config();
+                let next_quats = if self.params.o4_gyro_scrub_enabled {
+                    let report = o4_scrubber::scrub_o4_spikes_with_config(&mut omega_samples, &config);
+                    self.suspected_o4 = report.suspected_o4;
+                    self.spike_timestamps_ms = report.spike_timestamps_ms.clone();
+                    self.o4_scrub_applied = report.active_scrubbed_count > 0;
+                    let quats = if self.o4_scrub_applied {
+                        apply_local_quaternion_scrub(
+                            &self.orig_quaternions_backup,
+                            &omega_unscrubbed,
+                            &report,
+                            config.remove_tail,
+                        )
+                    } else {
+                        self.orig_quaternions_backup.clone()
+                    };
+                    self.last_o4_report = report;
+                    quats
+                } else {
+                    let report = o4_scrubber::detect_o4_spikes_with_config(&omega_samples, &config);
+                    self.suspected_o4 = report.suspected_o4;
+                    self.spike_timestamps_ms = report.spike_timestamps_ms.clone();
+                    self.o4_scrub_applied = false;
+                    self.last_o4_report = report;
+                    self.orig_quaternions_backup.clone()
+                };
+
+                let mut gyro = self.mgr.gyro.write();
+                let mut fm = gyro.file_metadata.read().clone();
+                fm.quaternions = next_quats;
+                gyro.file_metadata = fm.into();
+                // Always keep onboard quaternion mode (0) when raw IMU is absent;
+                // methods 1..=6 integrate empty raw_imu and would wipe out quaternions.
+                gyro.integration_method = 0;
+                gyro.integrate();
+                drop(gyro);
+                self.mgr.invalidate_smoothing();
+                self.mgr.invalidate_zooming();
+                return;
+            }
+
             let mut gyro = self.mgr.gyro.write();
             if self.user_set_integration_method {
                 gyro.integration_method = map_integration_method(&self.params.integration_method);
@@ -1856,24 +2985,34 @@ impl GyrofluxWasmEngine {
         }
 
         let mut next_imu = self.raw_imu_backup.clone();
-        let should_scrub = self.params.o4_gyro_scrub_enabled && !self.spike_timestamps_ms.is_empty();
+        let config = self.build_o4_config();
 
-        if should_scrub {
-            let mut gyro_tuples: Vec<(f64, [f64; 3])> = Vec::with_capacity(next_imu.len());
-            let mut indices: Vec<usize> = Vec::with_capacity(next_imu.len());
-            for (idx, s) in next_imu.iter().enumerate() {
-                if let Some(g) = s.gyro {
-                    gyro_tuples.push((s.timestamp_ms, g));
-                    indices.push(idx);
+        let mut gyro_tuples: Vec<(f64, [f64; 3])> = Vec::with_capacity(next_imu.len());
+        let mut indices: Vec<usize> = Vec::with_capacity(next_imu.len());
+        for (idx, s) in next_imu.iter().enumerate() {
+            if let Some(g) = s.gyro {
+                gyro_tuples.push((s.timestamp_ms, g));
+                indices.push(idx);
+            }
+        }
+
+        if self.params.o4_gyro_scrub_enabled {
+            let report = o4_scrubber::scrub_o4_spikes_with_config(&mut gyro_tuples, &config);
+            if report.active_scrubbed_count > 0 {
+                for (k, &orig_idx) in indices.iter().enumerate() {
+                    next_imu[orig_idx].gyro = Some(gyro_tuples[k].1);
                 }
             }
-            let scrubbed_n = o4_scrubber::scrub_o4_spikes(&mut gyro_tuples, &self.spike_timestamps_ms);
-            for (k, &orig_idx) in indices.iter().enumerate() {
-                next_imu[orig_idx].gyro = Some(gyro_tuples[k].1);
-            }
-            self.o4_scrub_applied = scrubbed_n > 0;
+            self.suspected_o4 = report.suspected_o4;
+            self.spike_timestamps_ms = report.spike_timestamps_ms.clone();
+            self.o4_scrub_applied = report.active_scrubbed_count > 0;
+            self.last_o4_report = report;
         } else {
+            let report = o4_scrubber::detect_o4_spikes_with_config(&gyro_tuples, &config);
+            self.suspected_o4 = report.suspected_o4;
+            self.spike_timestamps_ms = report.spike_timestamps_ms.clone();
             self.o4_scrub_applied = false;
+            self.last_o4_report = report;
         }
 
         let duration_fallback = self.mgr.params.read().duration_ms;
@@ -1962,7 +3101,9 @@ impl GyrofluxWasmEngine {
             } else {
                 None
             };
-            if self.user_set_integration_method {
+            if self.raw_imu_backup.is_empty() && !self.orig_quaternions_backup.is_empty() {
+                gyro.integration_method = 0;
+            } else if self.user_set_integration_method {
                 gyro.integration_method = map_integration_method(&p.integration_method);
             }
         }
@@ -2101,15 +3242,51 @@ impl GyrofluxWasmEngine {
         let gyro = self.mgr.gyro.read();
         let fm = gyro.file_metadata.read();
         let raw_imu = gyro.raw_imu(&fm);
-        let (duration_ms, min_fov) = {
+        let (duration_ms, min_fov, fovs_series) = {
             let p = self.mgr.params.read();
-            (p.duration_ms.max(gyro.duration_ms), p.min_fov)
+            let fovs_pts: Vec<(f64, f64)> = if !p.fovs.is_empty() {
+                let max_fov = p
+                    .fovs
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if max_fov.is_finite() {
+                    p.fovs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &fov)| (p.timestamp_at_frame(i as i32), (max_fov - fov).max(0.0)))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            (p.duration_ms.max(gyro.duration_ms), p.min_fov, fovs_pts)
         };
         let stats = StabilizationStats {
             max_pitch_deg: if gyro.max_angles.0.is_finite() { gyro.max_angles.0 } else { 0.0 },
             max_yaw_deg: if gyro.max_angles.1.is_finite() { gyro.max_angles.1 } else { 0.0 },
             max_roll_deg: if gyro.max_angles.2.is_finite() { gyro.max_angles.2 } else { 0.0 },
             max_zoom_percent: if min_fov.is_finite() && min_fov > 0.0001 { 100.0 / min_fov } else { 100.0 },
+        };
+
+        // Reverse the smoothed correction delta to recover original smoothed camera orientations,
+        // matching upstream `TimelineGyroChart.rs:432`: `(*sq / q).inverse()`.
+        let org_smoothed_quats: TimeQuat = if !gyro.smoothed_quaternions.is_empty()
+            && gyro.smoothed_quaternions.len() == gyro.quaternions.len()
+        {
+            gyro.smoothed_quaternions
+                .iter()
+                .zip(gyro.quaternions.iter())
+                .map(|((ts, sq), (_, q))| (*ts, (*sq / q).inverse()))
+                .collect()
+        } else {
+            gyro.smoothed_quaternions
+                .iter()
+                .filter_map(|(ts, sq)| gyro.quaternions.get(ts).map(|q| (*ts, (*sq / q).inverse())))
+                .collect()
         };
 
         let raw_series: Vec<(f64, [f32; 3])> = if !raw_imu.is_empty() {
@@ -2120,7 +3297,7 @@ impl GyrofluxWasmEngine {
         } else {
             compute_angular_velocity_samples(&gyro.quaternions)
         };
-        let smooth_series = compute_angular_velocity_samples(&gyro.smoothed_quaternions);
+        let smooth_series = compute_angular_velocity_samples(&org_smoothed_quats);
 
         let sync_offsets_ms: Vec<SyncOffsetPoint> = gyro
             .get_offsets()
@@ -2131,7 +3308,7 @@ impl GyrofluxWasmEngine {
             })
             .collect();
 
-        let source_len = raw_series.len().max(smooth_series.len());
+        let source_len = raw_series.len().max(smooth_series.len()).max(gyro.quaternions.len());
         if source_len == 0 || duration_ms <= 0.0 {
             return ChartBuffers {
                 timestamps_ms: Vec::new(),
@@ -2141,11 +3318,70 @@ impl GyrofluxWasmEngine {
                 smooth_x: Vec::new(),
                 smooth_y: Vec::new(),
                 smooth_z: Vec::new(),
+                quat_x: None,
+                quat_y: None,
+                quat_z: None,
+                quat_w: None,
+                smooth_quat_x: None,
+                smooth_quat_y: None,
+                smooth_quat_z: None,
+                smooth_quat_w: None,
+                zoom_fov: None,
+                unscrubbed_x: None,
+                unscrubbed_y: None,
+                unscrubbed_z: None,
                 spike_timestamps_ms: self.spike_timestamps_ms.clone(),
                 sync_offsets_ms,
                 stats,
             };
         }
+
+        let unscrubbed_series: Option<Vec<(f64, [f32; 3])>> = if self.o4_scrub_applied {
+            if !self.raw_imu_backup.is_empty() {
+                let v: Vec<(f64, [f32; 3])> = self
+                    .raw_imu_backup
+                    .iter()
+                    .filter_map(|s| s.gyro.map(|g| (s.timestamp_ms, [g[0] as f32, g[1] as f32, g[2] as f32])))
+                    .collect();
+                if v.is_empty() { None } else { Some(v) }
+            } else if !self.orig_quaternions_backup.is_empty() {
+                let v = compute_angular_velocity_samples(&self.orig_quaternions_backup);
+                if v.is_empty() { None } else { Some(v) }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Build offset-adjusted raw and smoothed quaternion series for Quaternions chart mode.
+        let has_quats = !gyro.quaternions.is_empty();
+        let raw_quat_series: Vec<(f64, [f64; 4])> = if has_quats {
+            gyro.quaternions
+                .iter()
+                .map(|(&ts_us, q)| {
+                    let mut ts = ts_us as f64 / 1000.0;
+                    ts += gyro.offset_at_gyro_timestamp(ts);
+                    let v = q.as_vector();
+                    (ts, [v[0], v[1], v[2], v[3]])
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let smooth_quat_series: Vec<(f64, [f64; 4])> = if !org_smoothed_quats.is_empty() {
+            org_smoothed_quats
+                .iter()
+                .map(|(&ts_us, q)| {
+                    let mut ts = ts_us as f64 / 1000.0;
+                    ts += gyro.offset_at_gyro_timestamp(ts);
+                    let v = q.as_vector();
+                    (ts, [v[0], v[1], v[2], v[3]])
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let count = source_len.min(MAX_CHART_POINTS);
         let mut timestamps_ms = Vec::with_capacity(count);
@@ -2155,18 +3391,27 @@ impl GyrofluxWasmEngine {
         let mut smooth_x = Vec::with_capacity(count);
         let mut smooth_y = Vec::with_capacity(count);
         let mut smooth_z = Vec::with_capacity(count);
+        let mut unscrubbed_x = unscrubbed_series.as_ref().map(|_| Vec::with_capacity(count));
+        let mut unscrubbed_y = unscrubbed_series.as_ref().map(|_| Vec::with_capacity(count));
+        let mut unscrubbed_z = unscrubbed_series.as_ref().map(|_| Vec::with_capacity(count));
 
         let t_start = raw_series
             .first()
             .map(|p| p.0)
             .or_else(|| smooth_series.first().map(|p| p.0))
+            .or_else(|| raw_quat_series.first().map(|p| p.0))
             .unwrap_or(0.0);
         let t_end = raw_series
             .last()
             .map(|p| p.0)
             .or_else(|| smooth_series.last().map(|p| p.0))
+            .or_else(|| raw_quat_series.last().map(|p| p.0))
             .unwrap_or(duration_ms)
             .max(t_start + 1.0);
+
+        let mut sampled_raw_q: Vec<[f64; 4]> = if has_quats { Vec::with_capacity(count) } else { Vec::new() };
+        let mut sampled_smooth_q: Vec<[f64; 4]> = if has_quats { Vec::with_capacity(count) } else { Vec::new() };
+        let mut prev_raw_q: Option<[f64; 4]> = None;
 
         for i in 0..count {
             let frac = if count <= 1 { 0.0 } else { i as f64 / (count - 1) as f64 };
@@ -2180,7 +3425,91 @@ impl GyrofluxWasmEngine {
             smooth_x.push(s[0]);
             smooth_y.push(s[1]);
             smooth_z.push(s[2]);
+            if let Some(ref us) = unscrubbed_series {
+                let u = sample_series_nearest(us, t);
+                if let (Some(ux), Some(uy), Some(uz)) =
+                    (unscrubbed_x.as_mut(), unscrubbed_y.as_mut(), unscrubbed_z.as_mut())
+                {
+                    ux.push(u[0]);
+                    uy.push(u[1]);
+                    uz.push(u[2]);
+                }
+            }
+            if has_quats {
+                let mut rq = sample_series_nearest_4(&raw_quat_series, t);
+                if let Some(prev) = prev_raw_q {
+                    let dot = rq[0] * prev[0] + rq[1] * prev[1] + rq[2] * prev[2] + rq[3] * prev[3];
+                    if dot < 0.0 {
+                        rq = [-rq[0], -rq[1], -rq[2], -rq[3]];
+                    }
+                }
+                prev_raw_q = Some(rq);
+                let mut sq = if !smooth_quat_series.is_empty() {
+                    sample_series_nearest_4(&smooth_quat_series, t)
+                } else {
+                    rq
+                };
+                let dot_sr = sq[0] * rq[0] + sq[1] * rq[1] + sq[2] * rq[2] + sq[3] * rq[3];
+                if dot_sr < 0.0 {
+                    sq = [-sq[0], -sq[1], -sq[2], -sq[3]];
+                }
+                sampled_raw_q.push(rq);
+                sampled_smooth_q.push(sq);
+            }
         }
+
+        let (quat_x, quat_y, quat_z, quat_w, smooth_quat_x, smooth_quat_y, smooth_quat_z, smooth_quat_w) =
+            if has_quats {
+                let mut qmax = 0.0f64;
+                for q in &sampled_raw_q {
+                    for &c in q {
+                        if c.abs() > qmax {
+                            qmax = c.abs();
+                        }
+                    }
+                }
+                let inv = if qmax > 1e-6 { 1.0 / qmax } else { 1.0 };
+                let mut qx = Vec::with_capacity(count);
+                let mut qy = Vec::with_capacity(count);
+                let mut qz = Vec::with_capacity(count);
+                let mut qw = Vec::with_capacity(count);
+                let mut sqx = Vec::with_capacity(count);
+                let mut sqy = Vec::with_capacity(count);
+                let mut sqz = Vec::with_capacity(count);
+                let mut sqw = Vec::with_capacity(count);
+                for (rq, sq) in sampled_raw_q.iter().zip(sampled_smooth_q.iter()) {
+                    qx.push((rq[0] * inv) as f32);
+                    qy.push((rq[1] * inv) as f32);
+                    qz.push((rq[2] * inv) as f32);
+                    qw.push((rq[3] * inv) as f32);
+                    sqx.push((sq[0] * inv) as f32);
+                    sqy.push((sq[1] * inv) as f32);
+                    sqz.push((sq[2] * inv) as f32);
+                    sqw.push((sq[3] * inv) as f32);
+                }
+                (Some(qx), Some(qy), Some(qz), Some(qw), Some(sqx), Some(sqy), Some(sqz), Some(sqw))
+            } else {
+                (None, None, None, None, None, None, None, None)
+            };
+
+        let zoom_fov = if !fovs_series.is_empty() {
+            let zmax = fovs_series
+                .iter()
+                .map(|&(_, v)| v.abs())
+                .fold(0.0f64, f64::max);
+            if zmax > 1e-6 {
+                let mut zout = Vec::with_capacity(count);
+                for &t in &timestamps_ms {
+                    let v = sample_scalar_nearest(&fovs_series, t) / zmax;
+                    zout.push(v.clamp(0.0, 1.0) as f32);
+                }
+                Some(zout)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         ChartBuffers {
             timestamps_ms,
@@ -2190,6 +3519,18 @@ impl GyrofluxWasmEngine {
             smooth_x,
             smooth_y,
             smooth_z,
+            quat_x,
+            quat_y,
+            quat_z,
+            quat_w,
+            smooth_quat_x,
+            smooth_quat_y,
+            smooth_quat_z,
+            smooth_quat_w,
+            zoom_fov,
+            unscrubbed_x,
+            unscrubbed_y,
+            unscrubbed_z,
             spike_timestamps_ms: self.spike_timestamps_ms.clone(),
             sync_offsets_ms,
             stats,
@@ -2298,6 +3639,58 @@ fn chart_to_js(chart: &ChartBuffers) -> js_sys::Object {
         &JsValue::from_str("smoothZ"),
         &js_sys::Float32Array::from(chart.smooth_z.as_slice()),
     );
+    if let (
+        Some(qx),
+        Some(qy),
+        Some(qz),
+        Some(qw),
+        Some(sqx),
+        Some(sqy),
+        Some(sqz),
+        Some(sqw),
+    ) = (
+        chart.quat_x.as_ref(),
+        chart.quat_y.as_ref(),
+        chart.quat_z.as_ref(),
+        chart.quat_w.as_ref(),
+        chart.smooth_quat_x.as_ref(),
+        chart.smooth_quat_y.as_ref(),
+        chart.smooth_quat_z.as_ref(),
+        chart.smooth_quat_w.as_ref(),
+    ) {
+        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("quatX"), &js_sys::Float32Array::from(qx.as_slice()));
+        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("quatY"), &js_sys::Float32Array::from(qy.as_slice()));
+        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("quatZ"), &js_sys::Float32Array::from(qz.as_slice()));
+        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("quatW"), &js_sys::Float32Array::from(qw.as_slice()));
+        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("smoothQuatX"), &js_sys::Float32Array::from(sqx.as_slice()));
+        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("smoothQuatY"), &js_sys::Float32Array::from(sqy.as_slice()));
+        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("smoothQuatZ"), &js_sys::Float32Array::from(sqz.as_slice()));
+        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("smoothQuatW"), &js_sys::Float32Array::from(sqw.as_slice()));
+    }
+    if let Some(zf) = chart.zoom_fov.as_ref() {
+        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("zoomFov"), &js_sys::Float32Array::from(zf.as_slice()));
+    }
+    if let (Some(ux), Some(uy), Some(uz)) = (
+        chart.unscrubbed_x.as_ref(),
+        chart.unscrubbed_y.as_ref(),
+        chart.unscrubbed_z.as_ref(),
+    ) {
+        let _ = js_sys::Reflect::set(
+            &obj,
+            &JsValue::from_str("unscrubbedX"),
+            &js_sys::Float32Array::from(ux.as_slice()),
+        );
+        let _ = js_sys::Reflect::set(
+            &obj,
+            &JsValue::from_str("unscrubbedY"),
+            &js_sys::Float32Array::from(uy.as_slice()),
+        );
+        let _ = js_sys::Reflect::set(
+            &obj,
+            &JsValue::from_str("unscrubbedZ"),
+            &js_sys::Float32Array::from(uz.as_slice()),
+        );
+    }
     let _ = js_sys::Reflect::set(
         &obj,
         &JsValue::from_str("spikeTimestampsMs"),
@@ -2308,6 +3701,15 @@ fn chart_to_js(chart: &ChartBuffers) -> js_sys::Object {
     let stats_val = serde_wasm_bindgen::to_value(&chart.stats).unwrap_or(JsValue::UNDEFINED);
     let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("stats"), &stats_val);
     obj
+}
+
+fn optical_result_to_js(info: &OpticalCorrectionInfo, chart: &ChartBuffers) -> Result<JsValue, JsValue> {
+    let info_val = serde_wasm_bindgen::to_value(info).map_err(|e| js_err(e.to_string()))?;
+    let chart_obj = chart_to_js(chart);
+    let out = js_sys::Object::new();
+    js_sys::Reflect::set(&out, &JsValue::from_str("info"), &info_val)?;
+    js_sys::Reflect::set(&out, &JsValue::from_str("chart"), &chart_obj)?;
+    Ok(out.into())
 }
 
 #[cfg(test)]
@@ -2942,5 +4344,650 @@ mod tests {
         engine.clear_sync_points_native().expect("clear sync points");
         let chart3 = engine.build_chart_data();
         assert!(chart3.sync_offsets_ms.is_empty());
+    }
+
+    #[test]
+    fn o4_diagnostics_serialization_and_unscrubbed_chart_overlay() {
+        let mut engine = GyrofluxWasmEngine::new();
+        engine.mgr.init_from_video_data(20_000.0, 60.0, 1200, (3840, 2160));
+        engine.mgr.input_file.write().url = "DJI_O4_Pro_flight.MP4".to_string();
+
+        // 20 s of 200 Hz synthetic gyro with an O4 I469D spike + tail on roll (axis 1) at t = 6000 ms
+        let mut imu = Vec::with_capacity(4000);
+        for i in 0..4000 {
+            let t_ms = i as f64 * 5.0;
+            let t_s = t_ms / 1000.0;
+            let gx = 12.0 * (2.0 * std::f64::consts::PI * 0.2 * t_s).sin();
+            let mut gy = 8.0 * (2.0 * std::f64::consts::PI * 0.15 * t_s).cos();
+            let gz = 15.0 * (2.0 * std::f64::consts::PI * 0.1 * t_s).sin();
+            let dt = t_ms - 6000.0;
+            if dt.abs() < 2.6 {
+                gy += 180.0;
+            } else if (dt - 5.0).abs() < 2.6 || (dt + 5.0).abs() < 2.6 {
+                gy += 110.0;
+            } else if dt > 10.0 && dt < 12_000.0 {
+                gy += 8.0 * (-(dt - 45.0).max(0.0) / 3200.0).exp();
+            }
+            imu.push(TimeIMU {
+                timestamp_ms: t_ms,
+                gyro: Some([gx, gy, gz]),
+                accl: Some([0.0, 0.0, 1.0]),
+                magn: None,
+            });
+        }
+        {
+            let mut gyro = engine.mgr.gyro.write();
+            gyro.duration_ms = 20_000.0;
+            gyro.integration_method = 0; // simulate onboard quaternions
+            gyro.set_raw_imu_override(imu);
+            gyro.integrate();
+        }
+
+        engine.has_embedded_gyro = engine.snapshot_raw_imu_and_detect_o4();
+        let diag_before = engine.get_o4_diagnostics_native();
+        assert!(diag_before.is_dji_o4);
+        assert!(diag_before.suspected_i469d);
+        assert!(!diag_before.scrub_applied);
+        assert_eq!(diag_before.active_scrubbed_count, 0);
+        assert_eq!(diag_before.spikes.len(), 1);
+        assert_eq!(diag_before.spikes[0].axis, "roll");
+        assert!((diag_before.sample_rate_hz - 200.0).abs() < 1.0);
+        assert_eq!(diag_before.gyro_source_label, "Onboard Quaternions");
+
+        // Before scrub, chart should have no unscrubbed overlay
+        let chart_before = engine.build_chart_data();
+        assert!(chart_before.unscrubbed_x.is_none());
+
+        // Enable scrubbing via params patch & reprocess
+        let patch: StabilizationParamsPatch = serde_json::from_str(
+            r#"{"o4GyroScrubEnabled": true, "o4ScrubSensitivity": "balanced", "o4RemoveTail": true}"#,
+        )
+        .expect("parse o4 patch");
+        engine.params.apply_patch(patch);
+        engine.reprocess_raw_imu();
+        engine.recompute_internal();
+
+        let diag_after = engine.get_o4_diagnostics_native();
+        assert!(diag_after.scrub_applied);
+        assert_eq!(diag_after.active_scrubbed_count, 1);
+        assert_eq!(diag_after.gyro_source_label, "VQF (scrubbed)");
+        assert!(diag_after.rms_reduction_pct > 20.0);
+
+        // Verify exact camelCase JSON keys match web/src/contracts/types.ts
+        let diag_json = serde_json::to_value(&diag_after).expect("serialize O4Diagnostics");
+        assert!(diag_json.get("detectedUnit").is_some());
+        assert!(diag_json.get("isDjiO4").is_some());
+        assert!(diag_json.get("suspectedI469d").is_some());
+        assert!(diag_json.get("hasEmbeddedLens").is_some());
+        assert!(diag_json.get("lensSourceLabel").is_some());
+        assert!(diag_json.get("gyroSourceLabel").is_some());
+        assert!(diag_json.get("isExternalGyro").is_some());
+        assert!(diag_json.get("sampleRateHz").is_some());
+        assert!(diag_json.get("scrubApplied").is_some());
+        assert!(diag_json.get("activeScrubbedCount").is_some());
+        assert!(diag_json.get("preScrubRmsDegS").is_some());
+        assert!(diag_json.get("postScrubRmsDegS").is_some());
+        assert!(diag_json.get("rmsReductionPct").is_some());
+        let spike0 = &diag_json["spikes"][0];
+        assert!(spike0.get("timestampMs").is_some());
+        assert!(spike0.get("axis").is_some());
+        assert!(spike0.get("peakJumpDegS").is_some());
+        assert!(spike0.get("madZ").is_some());
+        assert!(spike0.get("tailAmplitudeDegS").is_some());
+        assert!(spike0.get("tailTauMs").is_some());
+        assert!(spike0.get("excluded").is_some());
+
+        // After scrub, chart should attach unscrubbed overlay arrays of exact same length
+        let chart_after = engine.build_chart_data();
+        assert_eq!(
+            chart_after.unscrubbed_y.as_ref().map(|v| v.len()),
+            Some(chart_after.timestamps_ms.len())
+        );
+    }
+
+    #[test]
+    fn probe_real_dji_o4_clip_if_present() {
+        let path = std::path::Path::new(r"C:\Users\soura\Downloads\DJI O4\DJI_20260512143154_0002_D.MP4");
+        if !path.exists() {
+            println!("Real DJI O4 clip not present at {}, skipping probe.", path.display());
+            return;
+        }
+        let mut file = std::fs::File::open(path).expect("open real DJI O4 MP4 read-only");
+        let size_bytes = file.metadata().expect("file metadata").len();
+        let filename = path.file_name().unwrap().to_string_lossy().to_string();
+
+        let mut engine = GyrofluxWasmEngine::new();
+        // Use the clip's exact container video metadata (1440x1080 @ 60000/1001 fps, 62362.3 ms, 3738 frames)
+        engine
+            .mgr
+            .init_from_video_data(62_362.3, 60_000.0 / 1001.0, 3738, (1440, 1080));
+        engine.mgr.input_file.write().url = filename.clone();
+        engine
+            .mgr
+            .load_gyro_data(
+                &mut file,
+                size_bytes,
+                &filename,
+                true,
+                &FileLoadOptions::default(),
+                |_| {},
+                Arc::new(AtomicBool::new(false)),
+            )
+            .expect("load real DJI O4 gyro data");
+
+        engine.has_embedded_gyro = engine.snapshot_raw_imu_and_detect_o4();
+
+        let cam_id_debug = format!("{:?}", *engine.mgr.camera_id.read());
+        let (detected_source, imu_len, quat_len, orig_int_method, duration_ms) = {
+            let gyro = engine.mgr.gyro.read();
+            let fm = gyro.file_metadata.read();
+            (
+                fm.detected_source.clone(),
+                engine.raw_imu_backup.len(),
+                gyro.quaternions.len(),
+                engine.original_integration_method,
+                gyro.duration_ms,
+            )
+        };
+        let (lens_name, lens_id, lens_model, calib_dim, cam_mat_len, dist_model, lens_readout) = {
+            let lens = engine.mgr.lens.read();
+            (
+                lens.get_name(),
+                lens.identifier.clone(),
+                lens.lens_model.clone(),
+                (lens.calib_dimension.w, lens.calib_dimension.h),
+                lens.fisheye_params.camera_matrix.len(),
+                lens.distortion_model.clone(),
+                lens.frame_readout_time,
+            )
+        };
+        let (sp_readout_ms, sp_readout_dir, gyro_offsets_len) = {
+            let sp = engine.mgr.params.read();
+            let offs = engine.mgr.gyro.read().get_offsets().len();
+            (sp.frame_readout_time, sp.frame_readout_direction, offs)
+        };
+
+        println!("=== REAL DJI O4 CLIP PROBE ===");
+        println!("file: {filename} ({size_bytes} bytes)");
+        println!("camera_id: {cam_id_debug}");
+        println!("detected_source: {detected_source:?}");
+        println!("duration_ms: {duration_ms:.2}, imu_samples: {imu_len}, quats: {quat_len}");
+        println!("sample_rate_hz: {:.2}, original_integration_method: {orig_int_method}", engine.last_sample_rate_hz);
+        println!("embedded_readout: mgr.params=({sp_readout_ms:.3} ms, {sp_readout_dir:?}), synced_params=({:.3} ms, {:?}), lens_readout={lens_readout:?}, gyro_offsets={gyro_offsets_len}",
+            engine.params.frame_readout_time_ms, engine.params.frame_readout_direction);
+        println!("lens: name={lens_name:?} id={lens_id:?} model={lens_model:?} calib_dim={calib_dim:?} cam_mat_len={cam_mat_len} dist_model={dist_model:?}");
+
+        let diag = engine.get_o4_diagnostics_native();
+        println!(
+            "diagnostics (default/off): detected_unit={:?} is_dji_o4={} suspected_i469d={} has_embedded_lens={} lens_source={:?} gyro_source={:?}",
+            diag.detected_unit,
+            diag.is_dji_o4,
+            diag.suspected_i469d,
+            diag.has_embedded_lens,
+            diag.lens_source_label,
+            diag.gyro_source_label
+        );
+
+        // Recompute and inspect ComputeParams / KernelParams / transform matrices at t = 15000 ms
+        engine.recompute_internal();
+        let (kp, mats) = engine.compute_uniforms_native(15_000.0, 1440, 1080);
+        let cp = ComputeParams::from_manager(&engine.mgr);
+        let fovs_len = engine.mgr.params.read().fovs.len();
+        println!(
+            "ComputeParams: {}x{}, readout={:.3}ms ({:?}), fovs_len={}, distortion={:?}",
+            cp.width, cp.height, cp.frame_readout_time, cp.frame_readout_direction, fovs_len, cp.distortion_model.id()
+        );
+        println!(
+            "KernelParams@15s: size={}x{}, f={:?}, c={:?}, k[0..4]={:?}, fov={:.4}, matrix_count={}, distortion_model={}",
+            kp.width, kp.height, kp.f, kp.c, &kp.k[0..4], kp.fov, kp.matrix_count, kp.distortion_model as i32
+        );
+        if let Some(m0) = mats.first() {
+            println!("transform.matrices[0]: [{:.4}, {:.4}, {:.4} | {:.4}, {:.4}, {:.4} | {:.4}, {:.4}, {:.4}]",
+                m0[0], m0[1], m0[2], m0[3], m0[4], m0[5], m0[6], m0[7], m0[8]);
+        }
+
+        let samples: Vec<(f64, [f64; 3])> = if !engine.raw_imu_backup.is_empty() {
+            engine
+                .raw_imu_backup
+                .iter()
+                .filter_map(|s| s.gyro.map(|g| (s.timestamp_ms, g)))
+                .collect()
+        } else {
+            compute_quat_detection_omega_200hz(&engine.orig_quaternions_backup)
+        };
+        println!("extracted_angular_velocity_samples (200Hz equiv): {}", samples.len());
+
+        // STEP 1 DIAGNOSTIC: inspect actual waveform around key detected timestamps + raw quaternion dt_ms stats
+        {
+            let q_entries: Vec<(i64, Quat64)> = engine
+                .orig_quaternions_backup
+                .iter()
+                .map(|(&t, &q)| (t, q))
+                .collect();
+            let mut min_dt = f64::INFINITY;
+            let mut max_dt = 0.0f64;
+            let mut big_dts = 0usize;
+            for w in q_entries.windows(2) {
+                let dt = (w[1].0 - w[0].0) as f64 / 1000.0;
+                if dt < min_dt { min_dt = dt; }
+                if dt > max_dt { max_dt = dt; }
+                if dt > 2.0 { big_dts += 1; }
+            }
+            println!("raw quat dt_ms stats: min={min_dt:.4} max={max_dt:.4} count(>2ms)={big_dts}");
+
+            for &center_ms in &[10520.5f64, 10845.0, 15684.1, 17428.8] {
+                let c_idx = samples.partition_point(|s| s.0 < center_ms);
+                let lo = c_idx.saturating_sub(12);
+                let hi = (c_idx + 13).min(samples.len());
+                println!("--- Waveform @ {center_ms:.1} ms (200Hz equiv, idx {lo}..{hi}) ---");
+                let q0_idx = q_entries.partition_point(|&(t, _)| (t as f64 / 1000.0) < samples[lo].0).min(q_entries.len() - 1);
+                let q0 = q_entries[q0_idx].1;
+                for idx in lo..hi {
+                    let (t_ms, w) = samples[idx];
+                    let qi = q_entries.partition_point(|&(t, _)| (t as f64 / 1000.0) < t_ms).min(q_entries.len() - 1);
+                    let ang_deg = q0.angle_to(&q_entries[qi].1) * RAD_TO_DEG;
+                    let dq_sv = (q0.inverse() * q_entries[qi].1).scaled_axis() * RAD_TO_DEG;
+                    let dt_local = if idx > 0 { t_ms - samples[idx - 1].0 } else { 0.0 };
+                    println!(
+                        "  t={t_ms:8.2}ms dt={dt_local:5.2}ms w=[{:7.2}, {:7.2}, {:7.2}] deg/s | ang_from_start={ang_deg:6.2}deg rel_rpy=[{:6.2}, {:6.2}, {:6.2}]",
+                        w[0], w[1], w[2], dq_sv.x, dq_sv.y, dq_sv.z
+                    );
+                }
+            }
+        }
+
+        for sens in [
+            o4_scrubber::O4ScrubSensitivity::Conservative,
+            o4_scrubber::O4ScrubSensitivity::Balanced,
+            o4_scrubber::O4ScrubSensitivity::Aggressive,
+        ] {
+            let mut copy = samples.clone();
+            let cfg = o4_scrubber::O4ScrubConfig {
+                sensitivity: sens,
+                remove_tail: true,
+                excluded_timestamps_ms: Vec::new(),
+            };
+            let report = o4_scrubber::scrub_o4_spikes_with_config(&mut copy, &cfg);
+            println!(
+                "sensitivity={:<12} detected={} scrubbed={} pre_rms={:.3} post_rms={:.3} reduction={:.1}%",
+                sens.as_str(),
+                report.spikes.len(),
+                report.active_scrubbed_count,
+                report.pre_scrub_rms_degs,
+                report.post_scrub_rms_degs,
+                report.rms_reduction_pct
+            );
+            for (idx, sp) in report.spikes.iter().take(10).enumerate() {
+                println!(
+                    "  spike[{idx}]: t={:.1}ms axis={} jump={:.2}deg/s z={:.2} tail_amp={:.2}deg/s tail_tau={:.0}ms",
+                    sp.timestamp_ms, sp.axis, sp.peak_jump_degs, sp.mad_z, sp.tail_amplitude_degs, sp.tail_tau_ms
+                );
+            }
+        }
+
+        // Simulate App.tsx sending the ENTIRE StabilizationParams payload with default
+        // integrationMethod: "vqf" and o4GyroScrubEnabled: true on this quaternion-only O4P clip!
+        let full_app_patch = serde_json::json!({
+            "enabled": true,
+            "smoothingMethod": "default",
+            "smoothness": 0.5,
+            "integrationMethod": "vqf",
+            "o4GyroScrubEnabled": true,
+            "o4ScrubSensitivity": "balanced",
+            "o4RemoveTail": true,
+            "o4ExcludedSpikesMs": []
+        })
+        .to_string();
+        let chart = engine
+            .update_params_native(&full_app_patch)
+            .expect("update_params_native with full App.tsx payload");
+        let quat_count = engine.mgr.gyro.read().quaternions.len();
+        let smooth_count = engine.mgr.gyro.read().smoothed_quaternions.len();
+        let raw_energy: f64 = chart.raw_x.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let smooth_energy: f64 = chart.smooth_x.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let diag_after = engine.get_o4_diagnostics_native();
+        let (max_ang_delta_deg, mean_ang_delta_deg) = {
+            let scrubbed_q = engine.mgr.gyro.read().quaternions.clone();
+            let mut max_d = 0.0f64;
+            let mut sum_d = 0.0f64;
+            let mut cnt = 0usize;
+            for ((_, q_orig), (_, q_new)) in engine.orig_quaternions_backup.iter().zip(scrubbed_q.iter()) {
+                let d = q_orig.angle_to(q_new) * RAD_TO_DEG;
+                if d.is_finite() {
+                    if d > max_d { max_d = d; }
+                    sum_d += d;
+                    cnt += 1;
+                }
+            }
+            (max_d, if cnt > 0 { sum_d / cnt as f64 } else { 0.0 })
+        };
+        println!(
+            "after full App.tsx patch (vqf + scrub=true): quats={quat_count} smoothed={smooth_count} chart_pts={} raw_energy={raw_energy:.1} smooth_energy={smooth_energy:.1} quatX={:?} smoothQuatW={:?} zoomFov={:?} scrub_applied={} active_scrubbed={} max_ang_delta={max_ang_delta_deg:.3}deg mean_ang_delta={mean_ang_delta_deg:.3}deg gyro_source={:?}",
+            chart.timestamps_ms.len(),
+            chart.quat_x.as_ref().map(|v| v.len()),
+            chart.smooth_quat_w.as_ref().map(|v| v.len()),
+            chart.zoom_fov.as_ref().map(|v| v.len()),
+            diag_after.scrub_applied,
+            diag_after.active_scrubbed_count,
+            diag_after.gyro_source_label
+        );
+        assert!(quat_count > 1000, "quaternions must not vanish on O4P clip (got {quat_count})");
+        assert!(smooth_count > 1000, "smoothed_quaternions must not vanish on O4P clip (got {smooth_count})");
+        assert!(chart.timestamps_ms.len() > 100, "chart timestamps must be populated");
+        assert!(raw_energy > 1.0, "chart raw_x must have non-zero energy");
+        assert!(smooth_energy > 1.0, "chart smooth_x must have non-zero energy");
+        assert!(max_ang_delta_deg > 0.5, "real O4P scrub should remove measurable angular step (>0.5 deg), got {max_ang_delta_deg:.3} deg");
+        assert_eq!(chart.quat_x.as_ref().map(|v| v.len()), Some(chart.timestamps_ms.len()));
+        assert_eq!(chart.quat_w.as_ref().map(|v| v.len()), Some(chart.timestamps_ms.len()));
+        assert_eq!(chart.smooth_quat_x.as_ref().map(|v| v.len()), Some(chart.timestamps_ms.len()));
+        assert_eq!(chart.smooth_quat_w.as_ref().map(|v| v.len()), Some(chart.timestamps_ms.len()));
+        if diag_after.scrub_applied {
+            assert_eq!(
+                chart.unscrubbed_x.as_ref().map(|v| v.len()),
+                Some(chart.timestamps_ms.len()),
+                "unscrubbed_x overlay must be present when scrub is applied"
+            );
+        }
+        println!("=== END REAL DJI O4 CLIP PROBE ===");
+    }
+
+    #[test]
+    fn test_quaternion_scrub_removes_i469d_step_and_tail() {
+        // Synthesize a 26 s smooth ground-truth 2000 Hz TimeQuat trajectory (52,000 samples)
+        // with continuous 3-axis camera motion.
+        let hz = 2000.0;
+        let dt_s = 1.0 / hz;
+        let count = (26.0 * hz) as usize;
+        let deg_to_rad = std::f64::consts::PI / 180.0;
+
+        let mut q_true = TimeQuat::new();
+        let mut cur_q = Quat64::identity();
+        let mut sv_proto = cur_q.scaled_axis();
+        for i in 0..count {
+            let t_s = i as f64 * dt_s;
+            let ts_us = (t_s * 1_000_000.0).round() as i64;
+            if i > 0 {
+                let wx = 18.0 * (2.0 * std::f64::consts::PI * 0.25 * t_s).sin() * deg_to_rad;
+                let wy = 12.0 * (2.0 * std::f64::consts::PI * 0.18 * t_s + 0.5).cos() * deg_to_rad;
+                let wz = 22.0 * (2.0 * std::f64::consts::PI * 0.12 * t_s - 0.4).sin() * deg_to_rad;
+                sv_proto.x = wx * dt_s;
+                sv_proto.y = wy * dt_s;
+                sv_proto.z = wz * dt_s;
+                cur_q *= Quat64::from_scaled_axis(sv_proto);
+                cur_q.renormalize();
+            }
+            q_true.insert(ts_us, cur_q);
+        }
+
+        // Inject a realistic DJI O4 I469D glitch at t = 5.0 s:
+        // +3.8° single-axis yaw orientation jump over 20 ms followed by an exponential AHRS
+        // decay back to 0 with tau = 3.2 s (world-frame rigid-body glitch step + AHRS pull-back).
+        let t0_s = 5.0;
+        let ramp_s = 0.020;
+        let step_rad = 3.8 * deg_to_rad;
+        let tau_s = 3.2;
+
+        // World-frame error axis aligned with camera's yaw axis at t = 5.0 s
+        let q_at_t0 = *q_true.range(5_000_000..).next().unwrap().1;
+        sv_proto.x = 0.0;
+        sv_proto.y = 0.0;
+        sv_proto.z = step_rad;
+        let q_step_world = q_at_t0 * Quat64::from_scaled_axis(sv_proto) * q_at_t0.inverse();
+        let q_ident = Quat64::identity();
+
+        let mut q_glitched = TimeQuat::new();
+        for (&ts_us, &qt) in &q_true {
+            let t_s = ts_us as f64 / 1_000_000.0;
+            let frac = if t_s < t0_s {
+                0.0
+            } else if t_s < t0_s + ramp_s {
+                (t_s - t0_s) / ramp_s
+            } else {
+                (-(t_s - (t0_s + ramp_s)) / tau_s).exp()
+            };
+            let q_err = q_ident.slerp(&q_step_world, frac);
+            q_glitched.insert(ts_us, q_err * qt);
+        }
+
+        let max_err_deg = |a: &TimeQuat, b: &TimeQuat| -> f64 {
+            a.iter()
+                .zip(b.iter())
+                .map(|((_, qa), (_, qb))| qa.angle_to(qb) * RAD_TO_DEG)
+                .fold(0.0f64, f64::max)
+        };
+
+        let before_max_err = max_err_deg(&q_glitched, &q_true);
+        assert!(
+            before_max_err >= 3.5,
+            "Glitched trajectory must have >= 3.5 deg error before scrub, got {before_max_err:.3} deg"
+        );
+
+        let omega_200 = compute_quat_detection_omega_200hz(&q_glitched);
+        let mut omega_mut = omega_200.clone();
+        let report = o4_scrubber::scrub_o4_spikes_with_config(&mut omega_mut, &o4_scrubber::O4ScrubConfig::default());
+        assert!(report.suspected_o4, "Should detect synthetic I469D quaternion glitch");
+        assert_eq!(report.active_scrubbed_count, 1, "Expected 1 active spike, got {:?}", report.spikes);
+
+        let q_scrubbed = apply_local_quaternion_scrub(&q_glitched, &omega_200, &report, true);
+        let after_max_err = max_err_deg(&q_scrubbed, &q_true);
+        let end_err_deg = q_scrubbed
+            .range(25_000_000..)
+            .next()
+            .unwrap()
+            .1
+            .angle_to(q_true.range(25_000_000..).next().unwrap().1)
+            * RAD_TO_DEG;
+        let drift_vs_orig_deg = q_scrubbed
+            .range(25_000_000..)
+            .next()
+            .unwrap()
+            .1
+            .angle_to(q_glitched.range(25_000_000..).next().unwrap().1)
+            * RAD_TO_DEG;
+
+        println!(
+            "Synthetic I469D quat scrub: before_max_err={before_max_err:.3}deg -> after_max_err={after_max_err:.3}deg ({:.1}% reduction), err@25s={end_err_deg:.5}deg, drift_vs_orig@25s={drift_vs_orig_deg:.6}deg",
+            (1.0 - after_max_err / before_max_err) * 100.0
+        );
+        assert!(
+            after_max_err <= 0.5,
+            "Expected <= 0.5 deg max error after quaternion scrub (>= 85% reduction), got {after_max_err:.3} deg (before={before_max_err:.3} deg)"
+        );
+        assert!(
+            end_err_deg < 0.01 && drift_vs_orig_deg < 1e-6,
+            "Expected < 0.01 deg error and 0.0 drift at t=25s, got err={end_err_deg:.5} deg, drift={drift_vs_orig_deg:.6} deg"
+        );
+    }
+
+    #[test]
+    fn test_optical_correction_end_to_end_synthetic() {
+        let mut engine = GyrofluxWasmEngine::new();
+        let fps = 60.0;
+        let frame_count = 120usize;
+        let duration_ms = frame_count as f64 / fps * 1000.0;
+        let video_w = 1280usize;
+        let video_h = 720usize;
+        let tracked_w = 640u32;
+        let tracked_h = 360u32;
+
+        engine.mgr.init_from_video_data(duration_ms, fps, frame_count, (video_w, video_h));
+        engine.mgr.params.write().output_size = (video_w, video_h);
+
+        // Configure a clean pinhole lens profile so undistortion and projection match exactly.
+        let fx_full = 800.0f64;
+        let fy_full = 800.0f64;
+        let cx_full = video_w as f64 * 0.5;
+        let cy_full = video_h as f64 * 0.5;
+        {
+            let mut lens = LensProfile::default();
+            lens.calib_dimension.w = video_w;
+            lens.calib_dimension.h = video_h;
+            lens.fisheye_params.camera_matrix = vec![
+                [fx_full, 0.0, cx_full],
+                [0.0, fy_full, cy_full],
+                [0.0, 0.0, 1.0],
+            ];
+            lens.fisheye_params.distortion_coeffs = vec![0.0, 0.0, 0.0, 0.0];
+            *engine.mgr.lens.write() = lens;
+        }
+
+        let make_vec3 = |x: f64, y: f64, z: f64| {
+            let mut v = Quat64::identity().scaled_axis();
+            v.x = x;
+            v.y = y;
+            v.z = z;
+            v
+        };
+
+        // Smooth true camera orientation + vibrating corrupted gyro (12 Hz sinusoidal error).
+        let q_true_at = |t_s: f64| -> Quat64 {
+            let yaw = 0.08 * (2.0 * std::f64::consts::PI * 0.25 * t_s).sin();
+            let pitch = 0.04 * (2.0 * std::f64::consts::PI * 0.20 * t_s).sin();
+            Quat64::from_euler_angles(pitch, yaw, 0.0)
+        };
+        let q_gyro_at = |t_s: f64| -> Quat64 {
+            let vib_x = (1.5f64).to_radians() * (2.0 * std::f64::consts::PI * 12.0 * t_s).sin();
+            let vib_y = (1.2f64).to_radians() * (2.0 * std::f64::consts::PI * 12.0 * t_s + 0.7).cos();
+            let vib = Quat64::from_scaled_axis(make_vec3(vib_x, vib_y, 0.0));
+            q_true_at(t_s) * vib.inverse()
+        };
+
+        // Populate 300 Hz corrupted onboard quaternions.
+        let mut quats = TimeQuat::new();
+        let quat_hz = 300.0;
+        let quat_samples = ((duration_ms / 1000.0) * quat_hz).round() as usize + 1;
+        for i in 0..quat_samples {
+            let t_s = i as f64 / quat_hz;
+            let ts_us = (t_s * 1_000_000.0).round() as i64;
+            quats.insert(ts_us, q_gyro_at(t_s));
+        }
+
+        {
+            let mut gyro = engine.mgr.gyro.write();
+            let mut fm = gyro.file_metadata.read().clone();
+            fm.quaternions = quats.clone();
+            gyro.file_metadata = fm.into();
+            gyro.duration_ms = duration_ms;
+            gyro.integration_method = 0;
+            gyro.integrate();
+        }
+        engine.orig_quaternions_backup = quats;
+        engine.has_embedded_gyro = true;
+        engine.params.integration_method = "none".to_string();
+        engine.apply_params_to_mgr();
+        engine.recompute_internal();
+
+        // Build 360 persistent 3D world points distributed across all 6 vertical bands.
+        let fx_tr = fx_full * tracked_w as f64 / video_w as f64;
+        let fy_tr = fy_full * tracked_h as f64 / video_h as f64;
+        let cx_tr = tracked_w as f64 * 0.5;
+        let cy_tr = tracked_h as f64 * 0.5;
+        let q0 = q_true_at(0.0);
+        let mut world_pts = Vec::new();
+        let mut next_id = 1u32;
+        for row in 0..18 {
+            for col in 0..20 {
+                let u = 40.0 + (col as f64 / 19.0) * (tracked_w as f64 - 80.0);
+                let v = 18.0 + (row as f64 / 17.0) * (tracked_h as f64 - 36.0);
+                let bx = (u - cx_tr) / fx_tr;
+                let by = (v - cy_tr) / fy_tr;
+                let bz = 1.0;
+                // Camera bearing -> quat frame (`to_quat_frame` flips Y and Z) -> world frame.
+                let v_quat = make_vec3(bx, -by, -bz).normalize();
+                let w = q0 * v_quat;
+                world_pts.push((next_id, w));
+                next_id += 1;
+            }
+        }
+
+        let project_at = |t_s: f64, w: &[f64; 3]| -> Option<[f32; 2]> {
+            let v_quat = q_true_at(t_s).inverse() * make_vec3(w[0], w[1], w[2]);
+            // Quat frame -> camera frame (flip Y and Z back).
+            let cx = v_quat.x;
+            let cy = -v_quat.y;
+            let cz = -v_quat.z;
+            if cz <= 0.2 {
+                return None;
+            }
+            let u = (cx / cz) * fx_tr + cx_tr;
+            let v = (cy / cz) * fy_tr + cy_tr;
+            if u >= 2.0 && u <= (tracked_w as f64 - 2.0) && v >= 2.0 && v <= (tracked_h as f64 - 2.0) {
+                Some([u as f32, v as f32])
+            } else {
+                None
+            }
+        };
+
+        // 1. Begin -> Feed 90 pairs -> Finish(0.5, false)
+        engine
+            .begin_optical_correction_native(tracked_w, tracked_h, 0.0, duration_ms)
+            .expect("begin_optical_correction_native");
+
+        for frame_a in 0..90u32 {
+            let frame_b = frame_a + 1;
+            let ts_a_ms = frame_a as f64 * 1000.0 / fps;
+            let ts_b_ms = frame_b as f64 * 1000.0 / fps;
+            let mut ids = Vec::with_capacity(world_pts.len());
+            let mut coords = Vec::with_capacity(world_pts.len() * 4);
+            for (id, w) in &world_pts {
+                let w_arr = [w.x, w.y, w.z];
+                if let (Some(pa), Some(pb)) = (project_at(ts_a_ms / 1000.0, &w_arr), project_at(ts_b_ms / 1000.0, &w_arr)) {
+                    ids.push(*id);
+                    coords.extend_from_slice(&[pa[0], pa[1], pb[0], pb[1]]);
+                }
+            }
+            engine
+                .feed_optical_pair_native(frame_a, ts_a_ms, frame_b, ts_b_ms, &ids, &coords)
+                .expect("feed_optical_pair_native");
+        }
+
+        let (info, _chart) = engine
+            .finish_optical_correction_native(0.5, false)
+            .expect("finish_optical_correction_native");
+        assert!(info.available, "optical correction should be available");
+        assert!(info.has_correction, "optical correction should be installed");
+        assert!(info.enabled, "optical correction should be enabled");
+        assert!(info.applied, "optical correction should be applied");
+        assert!(!info.stale, "optical correction should not be stale");
+        assert!(info.has_motion, "has_motion should reflect embedded quaternions");
+        assert!(
+            info.measured_frames > 0,
+            "expected measured_frames > 0, got {}",
+            info.measured_frames
+        );
+        assert!(
+            info.rms_deg > 0.1,
+            "expected measurable correction rms_deg > 0.1 deg, got {}",
+            info.rms_deg
+        );
+
+        // 2. Refit with update_optical_correction_native(true, 0.8, true)
+        let (info_refit, _) = engine
+            .update_optical_correction_native(true, 0.8, true)
+            .expect("update_optical_correction_native refit");
+        assert!(info_refit.has_correction);
+        assert!(info_refit.enabled);
+        assert!(info_refit.applied);
+        assert!(!info_refit.stale);
+        assert!((info_refit.strength - 0.8).abs() < 1e-9);
+        assert!(info_refit.per_frame);
+        assert!(info_refit.rms_deg > 0.1);
+
+        // 3. Toggle disabled without clearing
+        let (info_disabled, _) = engine
+            .update_optical_correction_native(false, 0.8, true)
+            .expect("update_optical_correction_native disable");
+        assert!(info_disabled.has_correction);
+        assert!(!info_disabled.enabled);
+        assert!(!info_disabled.applied);
+        assert!(!info_disabled.stale);
+
+        // 4. Clear resets everything
+        let (info_cleared, _) = engine.clear_optical_correction_native();
+        assert!(!info_cleared.has_correction);
+        assert!(!info_cleared.enabled);
+        assert!(!info_cleared.applied);
+        assert_eq!(info_cleared.measured_frames, 0);
+        assert_eq!(info_cleared.frames, 0);
     }
 }
