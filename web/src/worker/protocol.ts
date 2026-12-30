@@ -3,6 +3,9 @@ import type {
   FrameUniformPacket,
   GyroChartData,
   LensProfileSummary,
+  O4Diagnostics,
+  OpticalCorrectionInfo,
+  OpticalTrackedPair,
   StabilizationParams,
   SyncPointResult,
   SyncSettings,
@@ -42,6 +45,18 @@ export interface EngineMethodArgs {
   finishAutoSync: undefined;
   clearSyncPoints: undefined;
   setSyncPointOffset: { timestampMs: number; offsetMs: number };
+  getO4Diagnostics: undefined;
+  beginOpticalCorrection: {
+    trackedWidth: number;
+    trackedHeight: number;
+    trimStartMs: number;
+    trimEndMs: number;
+  };
+  feedOpticalPairs: { pairs: OpticalTrackedPair[] };
+  finishOpticalCorrection: { strength: number; perFrame: boolean };
+  updateOpticalCorrection: { enabled: boolean; strength: number; perFrame: boolean };
+  clearOpticalCorrection: undefined;
+  getOpticalCorrectionInfo: undefined;
 }
 
 /** Results returned by each RPC method. */
@@ -61,6 +76,13 @@ export interface EngineMethodResults {
   finishAutoSync: { points: SyncPointResult[]; chart: GyroChartData };
   clearSyncPoints: GyroChartData;
   setSyncPointOffset: GyroChartData;
+  getO4Diagnostics: O4Diagnostics | null;
+  beginOpticalCorrection: void;
+  feedOpticalPairs: void;
+  finishOpticalCorrection: { info: OpticalCorrectionInfo; chart: GyroChartData };
+  updateOpticalCorrection: { info: OpticalCorrectionInfo; chart: GyroChartData };
+  clearOpticalCorrection: { info: OpticalCorrectionInfo; chart: GyroChartData };
+  getOpticalCorrectionInfo: OpticalCorrectionInfo;
 }
 
 export type EngineRpcMethod = keyof EngineMethodArgs;

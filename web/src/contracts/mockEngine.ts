@@ -8,6 +8,10 @@ import {
   type GyroChartData,
   type GyroEngineApi,
   type LensProfileSummary,
+  type O4Diagnostics,
+  type O4SpikeDetail,
+  type OpticalCorrectionInfo,
+  type OpticalTrackedPair,
   type StabilizationParams,
   type SyncPointResult,
   type SyncSettings,
@@ -213,17 +217,56 @@ export function packKernelParams(opts: {
   return buf;
 }
 
+interface SyntheticO4SpikeSpec {
+  timestampMs: number;
+  axis: 'pitch' | 'roll' | 'yaw';
+  peakJumpDegS: number;
+  madZ: number;
+  tailAmplitudeDegS: number;
+  tailTauMs: number;
+  minSensitivity: 'conservative' | 'balanced' | 'aggressive';
+}
+
+const SENSITIVITY_RANK: Record<'conservative' | 'balanced' | 'aggressive', number> = {
+  conservative: 0,
+  balanced: 1,
+  aggressive: 2,
+};
+
+function isSpikeExcluded(timestampMs: number, excludedMs: readonly number[]): boolean {
+  for (let i = 0; i < excludedMs.length; i += 1) {
+    if (Math.abs(excludedMs[i] - timestampMs) <= 25) return true;
+  }
+  return false;
+}
+
 export class MockGyroEngine implements GyroEngineApi {
-  private params: StabilizationParams = { ...DEFAULT_STABILIZATION_PARAMS };
-  private durationMs = 24000;
+  private params: StabilizationParams = {
+    ...DEFAULT_STABILIZATION_PARAMS,
+    o4ExcludedSpikesMs: [...DEFAULT_STABILIZATION_PARAMS.o4ExcludedSpikesMs],
+  };
+  private durationMs = 6000;
   private width = 1920;
   private height = 1080;
   private fps = 60;
   private filename = 'DJI_O4_Pro_Sample.mp4';
+  private isDjiO4 = true;
+  private detectedUnit: string | null = 'DJI O4 Air Unit Pro';
+  private isExternalGyro = false;
+  private externalGyroFilename: string | null = null;
   private selectedLens = SAMPLE_LENS_PROFILES[0].identifier;
-  private spikeTimestampsMs = new Float64Array([4200, 11850, 18900]);
+  private spikeTimestampsMs = new Float64Array([1200, 3100, 4800]);
   private syncOffsetsMs: Array<{ timestampMs: number; offsetMs: number }> = [];
   private pendingSyncPlan: SyncWindowPlan | null = null;
+  private opticalHasCorrection = false;
+  private opticalEnabled = false;
+  private opticalStrength = 1.0;
+  private opticalPerFrame = false;
+  private opticalFrames = 0;
+  private opticalMeasuredFrames = 0;
+  private opticalPendingPairs = 0;
+  private opticalRmsDeg = 0;
+  private opticalStale = false;
 
   async init(): Promise<void> {
     // Ready immediately
@@ -237,14 +280,25 @@ export class MockGyroEngine implements GyroEngineApi {
     this.width = metaHint?.width ?? 3840;
     this.height = metaHint?.height ?? 2160;
     this.fps = metaHint?.fps ?? 59.94;
-    this.durationMs = metaHint?.durationMs && metaHint.durationMs > 0 ? metaHint.durationMs : 24000;
+    this.durationMs = metaHint?.durationMs && metaHint.durationMs > 0 ? metaHint.durationMs : 6000;
     const frameCount = metaHint?.frameCount ?? Math.round((this.durationMs / 1000) * this.fps);
-    const isO4 = /dji|o4/i.test(file.name);
-    this.spikeTimestampsMs = isO4
-      ? new Float64Array([this.durationMs * 0.18, this.durationMs * 0.49, this.durationMs * 0.78])
-      : new Float64Array([this.durationMs * 0.32, this.durationMs * 0.71]);
+    const isO4 = /dji|o4|sample/i.test(file.name);
+    this.isDjiO4 = isO4;
+    this.isExternalGyro = false;
+    this.externalGyroFilename = null;
+    this.detectedUnit = /o4.*pro/i.test(file.name)
+      ? 'DJI O4 Air Unit Pro'
+      : /o4/i.test(file.name)
+        ? 'DJI O4 Air Unit'
+        : isO4
+          ? 'DJI O4 Air Unit Pro'
+          : null;
+
+    const detected = this.getDetectedSpikeSpecs();
+    this.spikeTimestampsMs = Float64Array.from(detected, (s) => s.timestampMs);
     this.syncOffsetsMs = [];
     this.pendingSyncPlan = null;
+    this.resetOpticalCorrectionState();
 
     return {
       filename: file.name,
@@ -255,17 +309,24 @@ export class MockGyroEngine implements GyroEngineApi {
       durationMs: this.durationMs,
       frameCount,
       codec: metaHint?.codec ?? 'avc1.640033',
-      cameraModel: isO4 ? 'DJI O4 Air Unit Pro' : 'Action Camera (Simulated)',
+      cameraModel: this.detectedUnit ?? 'Action Camera (Simulated)',
       hasEmbeddedGyro: true,
       suspectedO4I469d: this.spikeTimestampsMs.length > 0,
       o4SpikesDetected: this.spikeTimestampsMs.length,
+      frameReadoutTimeMs: isO4 ? 11.4 : 8.5,
+      frameReadoutDirection: 'top_to_bottom',
+      integrationMethod: 'vqf',
+      hasEmbeddedLens: isO4,
     };
   }
 
-  async loadExternalGyroFile(_file: File): Promise<void> {
+  async loadExternalGyroFile(file: File): Promise<void> {
+    this.isExternalGyro = true;
+    this.externalGyroFilename = file.name;
     this.spikeTimestampsMs = new Float64Array([]);
     this.syncOffsetsMs = [];
     this.pendingSyncPlan = null;
+    this.resetOpticalCorrectionState();
   }
 
   async searchLensProfiles(query: string): Promise<LensProfileSummary[]> {
@@ -288,9 +349,18 @@ export class MockGyroEngine implements GyroEngineApi {
     params: StabilizationParams;
     chart: GyroChartData;
   }> {
-    this.params = { ...this.params, ...patch };
+    this.params = {
+      ...this.params,
+      ...patch,
+      o4ExcludedSpikesMs: Array.isArray(patch.o4ExcludedSpikesMs)
+        ? [...patch.o4ExcludedSpikesMs]
+        : [...this.params.o4ExcludedSpikesMs],
+    };
     return {
-      params: { ...this.params },
+      params: {
+        ...this.params,
+        o4ExcludedSpikesMs: [...this.params.o4ExcludedSpikesMs],
+      },
       chart: this.buildSyntheticChart(),
     };
   }
@@ -478,6 +548,303 @@ export class MockGyroEngine implements GyroEngineApi {
     return this.buildSyntheticChart();
   }
 
+  async getO4Diagnostics(): Promise<O4Diagnostics | null> {
+    const detectedSpecs = this.getDetectedSpikeSpecs();
+    const excludedMs = this.params.o4ExcludedSpikesMs;
+    const spikes: O4SpikeDetail[] = detectedSpecs.map((spec) => ({
+      timestampMs: spec.timestampMs,
+      axis: spec.axis,
+      peakJumpDegS: spec.peakJumpDegS,
+      madZ: spec.madZ,
+      tailAmplitudeDegS: spec.tailAmplitudeDegS,
+      tailTauMs: spec.tailTauMs,
+      excluded: isSpikeExcluded(spec.timestampMs, excludedMs),
+    }));
+
+    const activeCount = this.params.o4GyroScrubEnabled
+      ? spikes.filter((s) => !s.excluded).length
+      : 0;
+    const scrubApplied = this.params.o4GyroScrubEnabled && activeCount > 0;
+    const { preScrubRmsDegS, postScrubRmsDegS } = this.computeSyntheticRmsMetrics(detectedSpecs);
+    const rmsReductionPct =
+      scrubApplied && preScrubRmsDegS > 1e-6
+        ? Math.max(0, Number((((preScrubRmsDegS - postScrubRmsDegS) / preScrubRmsDegS) * 100).toFixed(1)))
+        : 0;
+
+    const selectedProfile = SAMPLE_LENS_PROFILES.find((p) => p.identifier === this.selectedLens);
+    const lensSourceLabel = selectedProfile
+      ? selectedProfile.displayName
+      : this.isDjiO4
+        ? 'Embedded DJI O4 calibration'
+        : 'None';
+    const gyroSourceLabel = this.isExternalGyro
+      ? `External IMU (${this.externalGyroFilename ?? 'log'})`
+      : this.isDjiO4
+        ? 'DJI O4 Embedded IMU (2000 Hz)'
+        : 'Embedded Camera IMU (200 Hz)';
+
+    return {
+      detectedUnit: this.detectedUnit,
+      isDjiO4: this.isDjiO4,
+      suspectedI469d: !this.isExternalGyro && spikes.length > 0,
+      hasEmbeddedLens: this.isDjiO4,
+      lensSourceLabel,
+      gyroSourceLabel,
+      isExternalGyro: this.isExternalGyro,
+      sampleRateHz: this.isExternalGyro ? 500 : this.isDjiO4 ? 2000 : 200,
+      scrubApplied,
+      activeScrubbedCount: activeCount,
+      preScrubRmsDegS: Number(preScrubRmsDegS.toFixed(2)),
+      postScrubRmsDegS: Number(postScrubRmsDegS.toFixed(2)),
+      rmsReductionPct,
+      spikes,
+    };
+  }
+
+  private resetOpticalCorrectionState(): void {
+    this.opticalHasCorrection = false;
+    this.opticalEnabled = false;
+    this.opticalFrames = 0;
+    this.opticalMeasuredFrames = 0;
+    this.opticalPendingPairs = 0;
+    this.opticalRmsDeg = 0;
+    this.opticalStale = false;
+  }
+
+  private buildOpticalCorrectionInfo(): OpticalCorrectionInfo {
+    const applied =
+      this.opticalHasCorrection && this.opticalEnabled && this.opticalStrength > 0;
+    return {
+      available: true,
+      hasCorrection: this.opticalHasCorrection,
+      enabled: this.opticalEnabled,
+      applied,
+      stale: this.opticalHasCorrection && this.opticalStale,
+      hasMotion: this.opticalFrames > 0 || this.durationMs > 0,
+      strength: this.opticalStrength,
+      perFrame: this.opticalPerFrame,
+      frames: this.opticalFrames,
+      measuredFrames: this.opticalMeasuredFrames,
+      rmsDeg: applied
+        ? Number((this.opticalRmsDeg * this.opticalStrength).toFixed(3))
+        : this.opticalHasCorrection
+          ? Number(this.opticalRmsDeg.toFixed(3))
+          : 0,
+    };
+  }
+
+  async beginOpticalCorrection(
+    _trackedWidth: number,
+    _trackedHeight: number,
+    _trimStartMs: number,
+    _trimEndMs: number
+  ): Promise<void> {
+    this.opticalPendingPairs = 0;
+    this.opticalMeasuredFrames = 0;
+  }
+
+  async feedOpticalPairs(pairs: OpticalTrackedPair[]): Promise<void> {
+    this.opticalPendingPairs += pairs.length;
+    for (const pair of pairs) {
+      if (pair.ids.length >= 4) {
+        this.opticalMeasuredFrames += 1;
+      }
+    }
+  }
+
+  async finishOpticalCorrection(
+    strength: number,
+    perFrame: boolean
+  ): Promise<{ info: OpticalCorrectionInfo; chart: GyroChartData }> {
+    const clampedStrength = Number.isFinite(strength)
+      ? Math.max(0, Math.min(1, strength))
+      : 1.0;
+    const estimatedFrames = Math.max(1, Math.round((this.durationMs / 1000) * this.fps));
+    this.opticalFrames =
+      this.opticalPendingPairs > 0 ? this.opticalPendingPairs + 1 : estimatedFrames;
+    this.opticalMeasuredFrames =
+      this.opticalPendingPairs > 0
+        ? Math.max(1, this.opticalMeasuredFrames)
+        : Math.max(1, Math.round(this.opticalFrames * 0.92));
+    this.opticalHasCorrection = true;
+    this.opticalEnabled = true;
+    this.opticalStrength = clampedStrength;
+    this.opticalPerFrame = Boolean(perFrame);
+    this.opticalStale = false;
+    this.opticalRmsDeg = this.opticalPerFrame ? 0.14 : 0.08;
+
+    return {
+      info: this.buildOpticalCorrectionInfo(),
+      chart: this.buildSyntheticChart(),
+    };
+  }
+
+  async updateOpticalCorrection(
+    enabled: boolean,
+    strength: number,
+    perFrame: boolean
+  ): Promise<{ info: OpticalCorrectionInfo; chart: GyroChartData }> {
+    const clampedStrength = Number.isFinite(strength)
+      ? Math.max(0, Math.min(1, strength))
+      : this.opticalStrength;
+    this.opticalEnabled = Boolean(enabled);
+    this.opticalStrength = clampedStrength;
+    this.opticalPerFrame = Boolean(perFrame);
+    if (this.opticalHasCorrection) {
+      this.opticalRmsDeg = this.opticalPerFrame ? 0.14 : 0.08;
+    }
+
+    return {
+      info: this.buildOpticalCorrectionInfo(),
+      chart: this.buildSyntheticChart(),
+    };
+  }
+
+  async clearOpticalCorrection(): Promise<{
+    info: OpticalCorrectionInfo;
+    chart: GyroChartData;
+  }> {
+    this.resetOpticalCorrectionState();
+    return {
+      info: this.buildOpticalCorrectionInfo(),
+      chart: this.buildSyntheticChart(),
+    };
+  }
+
+  async getOpticalCorrectionInfo(): Promise<OpticalCorrectionInfo> {
+    return this.buildOpticalCorrectionInfo();
+  }
+
+  private getPhysicalSpikeSpecs(): SyntheticO4SpikeSpec[] {
+    if (this.isExternalGyro) return [];
+    const scale = this.durationMs < 5200 ? this.durationMs / 6000 : 1;
+    const t = (ms: number) => Math.round(ms * scale);
+    if (!this.isDjiO4) {
+      return [
+        {
+          timestampMs: Math.round(this.durationMs * 0.32),
+          axis: 'roll',
+          peakJumpDegS: 88.4,
+          madZ: 10.6,
+          tailAmplitudeDegS: 5.9,
+          tailTauMs: 2100,
+          minSensitivity: 'balanced',
+        },
+        {
+          timestampMs: Math.round(this.durationMs * 0.71),
+          axis: 'roll',
+          peakJumpDegS: 102.7,
+          madZ: 12.8,
+          tailAmplitudeDegS: 7.1,
+          tailTauMs: 2250,
+          minSensitivity: 'conservative',
+        },
+      ];
+    }
+    return [
+      {
+        timestampMs: t(1200),
+        axis: 'roll',
+        peakJumpDegS: 124.5,
+        madZ: 14.8,
+        tailAmplitudeDegS: 8.6,
+        tailTauMs: 2400,
+        minSensitivity: 'conservative',
+      },
+      {
+        timestampMs: t(2250),
+        axis: 'roll',
+        peakJumpDegS: 48.5,
+        madZ: 6.4,
+        tailAmplitudeDegS: 3.4,
+        tailTauMs: 1800,
+        minSensitivity: 'aggressive',
+      },
+      {
+        timestampMs: t(3100),
+        axis: 'roll',
+        peakJumpDegS: 118.2,
+        madZ: 13.4,
+        tailAmplitudeDegS: 8.2,
+        tailTauMs: 2350,
+        minSensitivity: 'balanced',
+      },
+      {
+        timestampMs: t(4800),
+        axis: 'roll',
+        peakJumpDegS: 131.0,
+        madZ: 16.1,
+        tailAmplitudeDegS: 9.1,
+        tailTauMs: 2450,
+        minSensitivity: 'conservative',
+      },
+    ];
+  }
+
+  private getDetectedSpikeSpecs(): SyntheticO4SpikeSpec[] {
+    const rank = SENSITIVITY_RANK[this.params.o4ScrubSensitivity] ?? 1;
+    return this.getPhysicalSpikeSpecs().filter(
+      (spec) => SENSITIVITY_RANK[spec.minSensitivity] <= rank
+    );
+  }
+
+  private evalSpikeContribution(
+    tsMs: number,
+    spec: SyntheticO4SpikeSpec,
+    includeImpulse: boolean,
+    includeTail: boolean
+  ): number {
+    const dt = (tsMs - spec.timestampMs) / 1000;
+    if (dt < 0 || dt >= 6.0) return 0;
+    if (dt < 0.08) {
+      return includeImpulse ? spec.peakJumpDegS * 0.52 * Math.exp(-dt * 45) : 0;
+    }
+    return includeTail
+      ? -spec.tailAmplitudeDegS * Math.exp(-(dt - 0.08) / Math.max(0.1, spec.tailTauMs / 1000))
+      : 0;
+  }
+
+  private computeSyntheticRmsMetrics(detectedSpecs: SyntheticO4SpikeSpec[]): {
+    preScrubRmsDegS: number;
+    postScrubRmsDegS: number;
+  } {
+    const physicalSpecs = this.getPhysicalSpikeSpecs();
+    const detectedSet = new Set(detectedSpecs.map((s) => s.timestampMs));
+    const count = 600;
+    let sumSqPre = 0;
+    let sumSqPost = 0;
+
+    for (let i = 0; i < count; i++) {
+      const ts = (i / (count - 1)) * this.durationMs;
+      const t = ts / 1000;
+      const baseY = Math.cos(t * 0.9) * 24 + Math.sin(t * 5.1) * 7 + Math.sin(t * 14.7) * 3.0;
+      let preOffset = 0;
+      let postOffset = 0;
+      for (const spec of physicalSpecs) {
+        const full = this.evalSpikeContribution(ts, spec, true, true);
+        preOffset += full;
+        const shouldScrub =
+          this.params.o4GyroScrubEnabled &&
+          detectedSet.has(spec.timestampMs) &&
+          !isSpikeExcluded(spec.timestampMs, this.params.o4ExcludedSpikesMs);
+        if (shouldScrub) {
+          postOffset += this.evalSpikeContribution(ts, spec, false, !this.params.o4RemoveTail);
+        } else {
+          postOffset += full;
+        }
+      }
+      const preVal = baseY + preOffset;
+      const postVal = baseY + postOffset;
+      sumSqPre += preVal * preVal;
+      sumSqPost += postVal * postVal;
+    }
+
+    return {
+      preScrubRmsDegS: Math.sqrt(sumSqPre / count),
+      postScrubRmsDegS: Math.sqrt(sumSqPost / count),
+    };
+  }
+
   private buildSyntheticChart(): GyroChartData {
     const count = 600;
     const timestampsMs = new Float64Array(count);
@@ -487,45 +854,153 @@ export class MockGyroEngine implements GyroEngineApi {
     const smoothX = new Float32Array(count);
     const smoothY = new Float32Array(count);
     const smoothZ = new Float32Array(count);
+    const quatX = new Float32Array(count);
+    const quatY = new Float32Array(count);
+    const quatZ = new Float32Array(count);
+    const quatW = new Float32Array(count);
+    const smoothQuatX = new Float32Array(count);
+    const smoothQuatY = new Float32Array(count);
+    const smoothQuatZ = new Float32Array(count);
+    const smoothQuatW = new Float32Array(count);
+    const zoomFov = new Float32Array(count);
+
+    const physicalSpecs = this.getPhysicalSpikeSpecs();
+    const detectedSpecs = this.getDetectedSpikeSpecs();
+    const detectedSet = new Set(detectedSpecs.map((s) => s.timestampMs));
+    this.spikeTimestampsMs = Float64Array.from(detectedSpecs, (s) => s.timestampMs);
+
+    const scrubEnabled = this.params.o4GyroScrubEnabled;
+    const unscrubbedX = scrubEnabled ? new Float32Array(count) : undefined;
+    const unscrubbedY = scrubEnabled ? new Float32Array(count) : undefined;
+    const unscrubbedZ = scrubEnabled ? new Float32Array(count) : undefined;
 
     const alpha = Math.max(0.05, 1.0 - this.params.smoothness * 0.92);
     let sx = 0, sy = 0, sz = 0;
+    let sPitch = 0, sRoll = 0, sYaw = 0;
+
+    const eulerToUnitQuat = (
+      pitch: number,
+      roll: number,
+      yaw: number
+    ): [number, number, number, number] => {
+      const cx = Math.cos(pitch * 0.5);
+      const sxq = Math.sin(pitch * 0.5);
+      const cy = Math.cos(roll * 0.5);
+      const syq = Math.sin(roll * 0.5);
+      const cz = Math.cos(yaw * 0.5);
+      const szq = Math.sin(yaw * 0.5);
+      let qw = cx * cy * cz + sxq * syq * szq;
+      let qx = sxq * cy * cz - cx * syq * szq;
+      let qy = cx * syq * cz + sxq * cy * szq;
+      let qz = cx * cy * szq - sxq * syq * cz;
+      const norm = Math.hypot(qx, qy, qz, qw) || 1;
+      qx /= norm;
+      qy /= norm;
+      qz /= norm;
+      qw /= norm;
+      return [qx, qy, qz, qw];
+    };
 
     for (let i = 0; i < count; i++) {
       const ts = (i / (count - 1)) * this.durationMs;
       const t = ts / 1000;
       timestampsMs[i] = ts;
 
-      let x = Math.sin(t * 1.4) * 18 + Math.sin(t * 7.3) * 6 + Math.cos(t * 19.1) * 2.5;
-      let y = Math.cos(t * 0.9) * 24 + Math.sin(t * 5.1) * 7 + Math.sin(t * 14.7) * 3.0;
-      let z = Math.sin(t * 0.6) * 32 + Math.cos(t * 3.8) * 5 + Math.sin(t * 11.2) * 2.0;
+      const x = Math.sin(t * 1.4) * 18 + Math.sin(t * 7.3) * 6 + Math.cos(t * 19.1) * 2.5;
+      const y = Math.cos(t * 0.9) * 24 + Math.sin(t * 5.1) * 7 + Math.sin(t * 14.7) * 3.0;
+      const z = Math.sin(t * 0.6) * 32 + Math.cos(t * 3.8) * 5 + Math.sin(t * 11.2) * 2.0;
 
-      // Simulate DJI O4 I469D single-axis impulse spike + exponential decay tail
-      let spikeOffsetY = 0;
-      for (let s = 0; s < this.spikeTimestampsMs.length; s++) {
-        const dt = (ts - this.spikeTimestampsMs[s]) / 1000;
-        if (dt >= 0 && dt < 0.08) {
-          spikeOffsetY += 62 * Math.exp(-dt * 45);
-        } else if (dt >= 0.08 && dt < 6.0) {
-          spikeOffsetY -= 8.5 * Math.exp(-(dt - 0.08) / 2.4);
+      // Simulate DJI O4 I469D single-axis impulse spikes + exponential decay tails
+      let unscrubbedOffsetY = 0;
+      let scrubbedOffsetY = 0;
+      for (const spec of physicalSpecs) {
+        const full = this.evalSpikeContribution(ts, spec, true, true);
+        unscrubbedOffsetY += full;
+        const shouldScrub =
+          scrubEnabled &&
+          detectedSet.has(spec.timestampMs) &&
+          !isSpikeExcluded(spec.timestampMs, this.params.o4ExcludedSpikesMs);
+        if (shouldScrub) {
+          scrubbedOffsetY += this.evalSpikeContribution(
+            ts,
+            spec,
+            false,
+            !this.params.o4RemoveTail
+          );
+        } else {
+          scrubbedOffsetY += full;
         }
       }
 
+      if (unscrubbedX && unscrubbedY && unscrubbedZ) {
+        unscrubbedX[i] = x;
+        unscrubbedY[i] = y + unscrubbedOffsetY;
+        unscrubbedZ[i] = z;
+      }
+
+      const opticalDamping =
+        this.opticalHasCorrection && this.opticalEnabled
+          ? 1 - 0.18 * this.opticalStrength * (this.opticalPerFrame ? 1.15 : 1.0)
+          : 1;
+      const activeOffsetY = (scrubEnabled ? scrubbedOffsetY : unscrubbedOffsetY) * opticalDamping;
+      const activeY = y + activeOffsetY;
       rawX[i] = x;
-      rawY[i] = y + spikeOffsetY;
+      rawY[i] = activeY;
       rawZ[i] = z;
 
-      const cleanY = this.params.o4GyroScrubEnabled ? y : y + spikeOffsetY;
       sx = i === 0 ? x : sx + alpha * (x - sx);
-      sy = i === 0 ? cleanY : sy + alpha * (cleanY - sy);
+      sy = i === 0 ? activeY : sy + alpha * (activeY - sy);
       sz = i === 0 ? z : sz + alpha * (z - sz);
 
       smoothX[i] = this.params.enabled ? sx : x;
-      smoothY[i] = this.params.enabled ? sy : cleanY;
+      smoothY[i] = this.params.enabled ? sy : activeY;
       smoothZ[i] = this.params.enabled ? sz : z;
+
+      // Smooth unit quaternion orientation curves (raw vs stabilized)
+      const rawPitch =
+        Math.sin(t * 1.4) * 0.22 + Math.sin(t * 7.3) * 0.045 + Math.cos(t * 19.1) * 0.015;
+      const rawRoll =
+        Math.cos(t * 0.9) * 0.28 +
+        Math.sin(t * 5.1) * 0.055 +
+        Math.sin(t * 14.7) * 0.018 +
+        activeOffsetY * 0.0025;
+      const rawYaw =
+        Math.sin(t * 0.6) * 0.35 + Math.cos(t * 3.8) * 0.04 + Math.sin(t * 11.2) * 0.012;
+
+      sPitch = i === 0 ? rawPitch : sPitch + alpha * (rawPitch - sPitch);
+      sRoll = i === 0 ? rawRoll : sRoll + alpha * (rawRoll - sRoll);
+      sYaw = i === 0 ? rawYaw : sYaw + alpha * (rawYaw - sYaw);
+
+      const [rqx, rqy, rqz, rqw] = eulerToUnitQuat(rawPitch, rawRoll, rawYaw);
+      quatX[i] = rqx;
+      quatY[i] = rqy;
+      quatZ[i] = rqz;
+      quatW[i] = rqw;
+
+      const [sqx, sqy, sqz, sqw] = this.params.enabled
+        ? eulerToUnitQuat(sPitch, sRoll, sYaw)
+        : [rqx, rqy, rqz, rqw];
+      smoothQuatX[i] = sqx;
+      smoothQuatY[i] = sqy;
+      smoothQuatZ[i] = sqz;
+      smoothQuatW[i] = sqw;
+
+      // Dynamic zooming FOV curve in (0..1]
+      if (!this.params.enabled || this.params.zoomingMethod === 'disabled') {
+        zoomFov[i] = 1.0;
+      } else if (this.params.zoomingMethod === 'static') {
+        zoomFov[i] = Math.max(0.55, 1.0 - 0.14 * this.params.smoothness);
+      } else {
+        const baseFov = 1.0 - 0.1 * this.params.smoothness;
+        const wave =
+          0.05 *
+          this.params.smoothness *
+          (0.6 * Math.sin(t * 1.15) + 0.4 * Math.cos(t * 2.4 + 0.7));
+        zoomFov[i] = Math.min(1.0, Math.max(0.5, baseFov - Math.abs(wave)));
+      }
     }
 
-    return {
+    const chart: GyroChartData = {
       timestampsMs,
       rawX,
       rawY,
@@ -533,8 +1008,23 @@ export class MockGyroEngine implements GyroEngineApi {
       smoothX,
       smoothY,
       smoothZ,
+      quatX,
+      quatY,
+      quatZ,
+      quatW,
+      smoothQuatX,
+      smoothQuatY,
+      smoothQuatZ,
+      smoothQuatW,
+      zoomFov,
       spikeTimestampsMs: this.spikeTimestampsMs,
       syncOffsetsMs: this.syncOffsetsMs.map((entry) => ({ ...entry })),
     };
+    if (unscrubbedX && unscrubbedY && unscrubbedZ) {
+      chart.unscrubbedX = unscrubbedX;
+      chart.unscrubbedY = unscrubbedY;
+      chart.unscrubbedZ = unscrubbedZ;
+    }
+    return chart;
   }
 }

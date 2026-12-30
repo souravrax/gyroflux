@@ -6,7 +6,14 @@ import {
   type FrameUniformPacket,
   type GyroChartData,
   type GyroEngineApi,
+  type IntegrationMethod,
   type LensProfileSummary,
+  type O4Diagnostics,
+  type O4SpikeAxis,
+  type O4SpikeDetail,
+  type OpticalCorrectionInfo,
+  type OpticalTrackedPair,
+  type ReadoutDirection,
   type StabilizationParams,
   type SyncPointResult,
   type SyncSettings,
@@ -186,7 +193,14 @@ export function normalizeStabilizationParams(
   fallback: StabilizationParams
 ): StabilizationParams {
   const record = asRecord(parseMaybeJson(raw));
-  if (!record) return { ...fallback };
+  if (!record) {
+    return {
+      ...fallback,
+      o4ExcludedSpikesMs: Array.isArray(fallback.o4ExcludedSpikesMs)
+        ? [...fallback.o4ExcludedSpikesMs]
+        : [],
+    };
+  }
 
   const bool = (key: string, fb: boolean): boolean => {
     const field = getField(record, paramKeys(key));
@@ -207,6 +221,27 @@ export function normalizeStabilizationParams(
   ): T => {
     const field = getField(record, paramKeys(key));
     return field.found ? toEnumValue(field.value, allowed, fb) : fb;
+  };
+  const numArray = (key: string, fb: number[]): number[] => {
+    const field = getField(record, paramKeys(key));
+    const fallbackCopy = Array.isArray(fb) ? [...fb] : [];
+    if (!field.found) return fallbackCopy;
+    const parsed = parseMaybeJson(field.value);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .map((item) => toNumber(item, NaN))
+        .filter((value) => Number.isFinite(value));
+    }
+    if (ArrayBuffer.isView(parsed) && !(parsed instanceof DataView)) {
+      const source = parsed as unknown as ArrayLike<number>;
+      const out: number[] = [];
+      for (let i = 0; i < source.length; i += 1) {
+        const value = toNumber(source[i], NaN);
+        if (Number.isFinite(value)) out.push(value);
+      }
+      return out;
+    }
+    return fallbackCopy;
   };
 
   return {
@@ -319,6 +354,13 @@ export function normalizeStabilizationParams(
     ),
     gyroOffsetMs: num('gyroOffsetMs', fallback.gyroOffsetMs),
     o4GyroScrubEnabled: bool('o4GyroScrubEnabled', fallback.o4GyroScrubEnabled),
+    o4ScrubSensitivity: enumValue(
+      'o4ScrubSensitivity',
+      ['conservative', 'balanced', 'aggressive'] as const,
+      fallback.o4ScrubSensitivity
+    ),
+    o4RemoveTail: bool('o4RemoveTail', fallback.o4RemoveTail),
+    o4ExcludedSpikesMs: numArray('o4ExcludedSpikesMs', fallback.o4ExcludedSpikesMs),
     backgroundMode: enumValue(
       'backgroundMode',
       ['solid', 'repeat', 'mirror', 'margin_feather'] as const,
@@ -415,6 +457,42 @@ export function normalizeChart(raw: unknown): GyroChartData {
     syncOffsetsMs,
   };
 
+  const quatX = toFloat32Array(field(['quatX', 'quat_x', 'orgQuatX', 'org_quat_x']));
+  const quatY = toFloat32Array(field(['quatY', 'quat_y', 'orgQuatY', 'org_quat_y']));
+  const quatZ = toFloat32Array(field(['quatZ', 'quat_z', 'orgQuatZ', 'org_quat_z']));
+  const quatW = toFloat32Array(field(['quatW', 'quat_w', 'orgQuatW', 'org_quat_w']));
+  if (quatX.length > 0) chart.quatX = quatX;
+  if (quatY.length > 0) chart.quatY = quatY;
+  if (quatZ.length > 0) chart.quatZ = quatZ;
+  if (quatW.length > 0) chart.quatW = quatW;
+
+  const smoothQuatX = toFloat32Array(
+    field(['smoothQuatX', 'smooth_quat_x', 'smoothedQuatX', 'smoothed_quat_x'])
+  );
+  const smoothQuatY = toFloat32Array(
+    field(['smoothQuatY', 'smooth_quat_y', 'smoothedQuatY', 'smoothed_quat_y'])
+  );
+  const smoothQuatZ = toFloat32Array(
+    field(['smoothQuatZ', 'smooth_quat_z', 'smoothedQuatZ', 'smoothed_quat_z'])
+  );
+  const smoothQuatW = toFloat32Array(
+    field(['smoothQuatW', 'smooth_quat_w', 'smoothedQuatW', 'smoothed_quat_w'])
+  );
+  if (smoothQuatX.length > 0) chart.smoothQuatX = smoothQuatX;
+  if (smoothQuatY.length > 0) chart.smoothQuatY = smoothQuatY;
+  if (smoothQuatZ.length > 0) chart.smoothQuatZ = smoothQuatZ;
+  if (smoothQuatW.length > 0) chart.smoothQuatW = smoothQuatW;
+
+  const zoomFov = toFloat32Array(field(['zoomFov', 'zoom_fov', 'fovs', 'zoom']));
+  if (zoomFov.length > 0) chart.zoomFov = zoomFov;
+
+  const unscrubbedX = toFloat32Array(field(['unscrubbedX', 'unscrubbed_x']));
+  const unscrubbedY = toFloat32Array(field(['unscrubbedY', 'unscrubbed_y']));
+  const unscrubbedZ = toFloat32Array(field(['unscrubbedZ', 'unscrubbed_z']));
+  if (unscrubbedX.length > 0) chart.unscrubbedX = unscrubbedX;
+  if (unscrubbedY.length > 0) chart.unscrubbedY = unscrubbedY;
+  if (unscrubbedZ.length > 0) chart.unscrubbedZ = unscrubbedZ;
+
   if (statsRecord) {
     const statsNum = (keys: string[]): number => {
       const statField = getField(statsRecord, keys);
@@ -509,7 +587,7 @@ export function normalizeVideoSummary(
     'suspected_o4i469d',
   ]);
 
-  return {
+  const summary: VideoSummary = {
     filename: stringField(['filename', 'fileName', 'name'], fallback.filename),
     sizeBytes: numberField(['sizeBytes', 'size_bytes', 'size'], fallback.sizeBytes),
     width: numberField(['width'], fallback.width),
@@ -528,6 +606,67 @@ export function normalizeVideoSummary(
       : spikeCount > 0,
     o4SpikesDetected: spikeCount,
   };
+
+  const readoutTimeField = getField(record, [
+    'frameReadoutTimeMs',
+    'frame_readout_time_ms',
+    'frameReadoutTime',
+    'frame_readout_time',
+  ]);
+  if (readoutTimeField.found && readoutTimeField.value !== null) {
+    const readoutTimeMs = toNumber(readoutTimeField.value, NaN);
+    if (Number.isFinite(readoutTimeMs)) {
+      summary.frameReadoutTimeMs = readoutTimeMs;
+    }
+  }
+
+  const readoutDirField = getField(record, ['frameReadoutDirection', 'frame_readout_direction']);
+  if (readoutDirField.found && typeof readoutDirField.value === 'string') {
+    const allowedDirs: readonly ReadoutDirection[] = [
+      'top_to_bottom',
+      'bottom_to_top',
+      'left_to_right',
+      'right_to_left',
+    ];
+    const normalized = readoutDirField.value.trim().toLowerCase();
+    const matchedDir = allowedDirs.find((dir) => dir === normalized);
+    if (matchedDir) {
+      summary.frameReadoutDirection = matchedDir;
+    }
+  }
+
+  const integrationField = getField(record, ['integrationMethod', 'integration_method']);
+  if (integrationField.found && typeof integrationField.value === 'string') {
+    const allowedMethods: readonly IntegrationMethod[] = [
+      'none',
+      'complementary',
+      'vqf',
+      'simple_gyro',
+      'simple_gyro_accel',
+      'mahony',
+      'madgwick',
+    ];
+    const normalized = integrationField.value.trim().toLowerCase();
+    const matchedMethod = allowedMethods.find((method) => method === normalized);
+    if (matchedMethod) {
+      summary.integrationMethod = matchedMethod;
+    }
+  }
+
+  const embeddedLensField = getField(record, ['hasEmbeddedLens', 'has_embedded_lens']);
+  if (embeddedLensField.found && embeddedLensField.value !== null) {
+    summary.hasEmbeddedLens = toBoolean(embeddedLensField.value, false);
+  }
+
+  const activeLensField = getField(record, ['activeLensProfile', 'active_lens_profile']);
+  if (activeLensField.found && activeLensField.value !== null) {
+    const lensRec = asRecord(parseMaybeJson(activeLensField.value));
+    if (lensRec) {
+      summary.activeLensProfile = parseLensProfileRecord(lensRec);
+    }
+  }
+
+  return summary;
 }
 
 function parseLensProfileRecord(record: UnknownRecord): LensProfileSummary | null {
@@ -745,14 +884,172 @@ export function normalizeSyncPointsResult(raw: unknown): SyncPointResult[] {
   return points;
 }
 
+function toO4SpikeAxis(value: unknown, fallback: O4SpikeAxis = 'roll'): O4SpikeAxis {
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'pitch' || normalized === 'x') return 'pitch';
+    if (normalized === 'roll' || normalized === 'y') return 'roll';
+    if (normalized === 'yaw' || normalized === 'z') return 'yaw';
+  } else if (typeof value === 'number') {
+    if (value === 0) return 'pitch';
+    if (value === 1) return 'roll';
+    if (value === 2) return 'yaw';
+  }
+  return fallback;
+}
+
+export function normalizeO4Diagnostics(raw: unknown): O4Diagnostics | null {
+  const outer = asRecord(parseMaybeJson(raw));
+  if (!outer) return null;
+  const nestedField = getField(outer, ['diagnostics', 'o4Diagnostics', 'o4_diagnostics']);
+  const record = nestedField.found
+    ? asRecord(parseMaybeJson(nestedField.value)) ?? outer
+    : outer;
+
+  const boolField = (keys: string[], fb: boolean): boolean => {
+    const field = getField(record, keys);
+    return field.found ? toBoolean(field.value, fb) : fb;
+  };
+  const numField = (keys: string[], fb: number): number => {
+    const field = getField(record, keys);
+    return field.found ? toNumber(field.value, fb) : fb;
+  };
+  const strField = (keys: string[], fb: string): string => {
+    const field = getField(record, keys);
+    return field.found ? toStringValue(field.value, fb) : fb;
+  };
+
+  const unitField = getField(record, ['detectedUnit', 'detected_unit']);
+  let detectedUnit: string | null = null;
+  if (unitField.found && unitField.value !== null) {
+    const text = toStringValue(unitField.value, '').trim();
+    detectedUnit = text ? text : null;
+  }
+
+  const spikesRaw = parseMaybeJson(
+    getField(record, ['spikes', 'spikeDetails', 'spike_details']).value
+  );
+  const spikes: O4SpikeDetail[] = [];
+  if (Array.isArray(spikesRaw)) {
+    for (const item of spikesRaw) {
+      const entry = asRecord(parseMaybeJson(item));
+      if (!entry) continue;
+      const spikeNum = (keys: string[], fb = 0): number => {
+        const f = getField(entry, keys);
+        return f.found ? toNumber(f.value, fb) : fb;
+      };
+      const excludedField = getField(entry, ['excluded', 'isExcluded', 'is_excluded']);
+      spikes.push({
+        timestampMs: spikeNum(['timestampMs', 'timestamp_ms', 'timestamp', 't']),
+        axis: toO4SpikeAxis(getField(entry, ['axis']).value, 'roll'),
+        peakJumpDegS: spikeNum(['peakJumpDegS', 'peak_jump_deg_s', 'peakJump', 'peak_jump']),
+        madZ: spikeNum(['madZ', 'mad_z']),
+        tailAmplitudeDegS: spikeNum([
+          'tailAmplitudeDegS',
+          'tail_amplitude_deg_s',
+          'tailAmplitude',
+          'tail_amplitude',
+        ]),
+        tailTauMs: spikeNum(['tailTauMs', 'tail_tau_ms', 'tailTau', 'tail_tau']),
+        excluded: excludedField.found ? toBoolean(excludedField.value, false) : false,
+      });
+    }
+  }
+
+  return {
+    detectedUnit,
+    isDjiO4: boolField(['isDjiO4', 'is_dji_o4', 'is_dji_o_4'], false),
+    suspectedI469d: boolField(
+      [
+        'suspectedI469d',
+        'suspected_i469d',
+        'suspected_i_469_d',
+        'suspectedO4I469d',
+        'suspected_o4_i469d',
+      ],
+      spikes.length > 0
+    ),
+    hasEmbeddedLens: boolField(['hasEmbeddedLens', 'has_embedded_lens'], false),
+    lensSourceLabel: strField(['lensSourceLabel', 'lens_source_label'], ''),
+    gyroSourceLabel: strField(['gyroSourceLabel', 'gyro_source_label'], ''),
+    isExternalGyro: boolField(['isExternalGyro', 'is_external_gyro'], false),
+    sampleRateHz: numField(['sampleRateHz', 'sample_rate_hz'], 0),
+    scrubApplied: boolField(['scrubApplied', 'scrub_applied'], false),
+    activeScrubbedCount: Math.max(
+      0,
+      Math.round(numField(['activeScrubbedCount', 'active_scrubbed_count'], 0))
+    ),
+    preScrubRmsDegS: numField(['preScrubRmsDegS', 'pre_scrub_rms_deg_s', 'pre_scrub_rms'], 0),
+    postScrubRmsDegS: numField(['postScrubRmsDegS', 'post_scrub_rms_deg_s', 'post_scrub_rms'], 0),
+    rmsReductionPct: numField(['rmsReductionPct', 'rms_reduction_pct'], 0),
+    spikes,
+  };
+}
+
+export function normalizeOpticalCorrectionInfo(raw: unknown): OpticalCorrectionInfo {
+  const outer = asRecord(parseMaybeJson(raw));
+  if (!outer) {
+    return {
+      available: false,
+      hasCorrection: false,
+      enabled: false,
+      applied: false,
+      stale: false,
+      hasMotion: false,
+      strength: 1,
+      perFrame: false,
+      frames: 0,
+      measuredFrames: 0,
+      rmsDeg: 0,
+    };
+  }
+  const nestedField = getField(outer, [
+    'info',
+    'opticalCorrectionInfo',
+    'optical_correction_info',
+    'opticalCorrection',
+    'optical_correction',
+  ]);
+  const record = nestedField.found
+    ? asRecord(parseMaybeJson(nestedField.value)) ?? outer
+    : outer;
+
+  const boolField = (keys: string[], fb: boolean): boolean => {
+    const field = getField(record, keys);
+    return field.found ? toBoolean(field.value, fb) : fb;
+  };
+  const numField = (keys: string[], fb: number): number => {
+    const field = getField(record, keys);
+    return field.found ? toNumber(field.value, fb) : fb;
+  };
+
+  return {
+    available: boolField(['available'], false),
+    hasCorrection: boolField(['hasCorrection', 'has_correction'], false),
+    enabled: boolField(['enabled'], false),
+    applied: boolField(['applied'], false),
+    stale: boolField(['stale'], false),
+    hasMotion: boolField(['hasMotion', 'has_motion'], false),
+    strength: numField(['strength'], 1),
+    perFrame: boolField(['perFrame', 'per_frame'], false),
+    frames: Math.max(0, Math.round(numField(['frames', 'frameCount', 'frame_count'], 0))),
+    measuredFrames: Math.max(
+      0,
+      Math.round(numField(['measuredFrames', 'measured_frames'], 0))
+    ),
+    rmsDeg: numField(['rmsDeg', 'rms_deg'], 0),
+  };
+}
+
 function requireWasmMethod<K extends keyof WasmGyroEngineHandle>(
   wasm: WasmGyroEngineHandle,
-  methodName: K
+  methodName: K,
+  feature = 'Auto Sync'
 ): NonNullable<WasmGyroEngineHandle[K]> {
   const fn = wasm[methodName];
   if (typeof fn !== 'function') {
     throw new Error(
-      `The loaded gyroflux WASM build does not implement "${String(methodName)}". Rebuild the WASM package to enable Auto Sync.`
+      `The loaded gyroflux WASM build does not implement "${String(methodName)}". Rebuild the WASM package to enable ${feature}.`
     );
   }
   return fn as NonNullable<WasmGyroEngineHandle[K]>;
@@ -929,5 +1226,94 @@ export class WasmGyroEngineAdapter implements GyroEngineApi {
 
   async setSyncPointOffset(timestampMs: number, offsetMs: number): Promise<GyroChartData> {
     return setSyncPointOffsetOnWasm(this.wasm, timestampMs, offsetMs);
+  }
+
+  async getO4Diagnostics(): Promise<O4Diagnostics | null> {
+    const getDiagnostics = this.wasm.get_o4_diagnostics;
+    if (typeof getDiagnostics !== 'function') return null;
+    const raw = await Promise.resolve(getDiagnostics.call(this.wasm));
+    return normalizeO4Diagnostics(raw);
+  }
+
+  private async normalizeOpticalResult(
+    raw: unknown
+  ): Promise<{ info: OpticalCorrectionInfo; chart: GyroChartData }> {
+    const record = asRecord(parseMaybeJson(raw));
+    if (!record) {
+      return {
+        info: normalizeOpticalCorrectionInfo(null),
+        chart: await readChartDataFromWasm(this.wasm),
+      };
+    }
+    const infoField = getField(record, [
+      'info',
+      'opticalCorrectionInfo',
+      'optical_correction_info',
+      'opticalCorrection',
+      'optical_correction',
+    ]);
+    const info = normalizeOpticalCorrectionInfo(infoField.found ? infoField.value : record);
+
+    let chartField = getField(record, ['chart', 'gyroChart', 'gyro_chart', 'telemetry']);
+    if (!chartField.found) {
+      const looksLikeChart = getField(record, ['timestampsMs', 'timestamps_ms', 'timestamps']);
+      if (looksLikeChart.found) chartField = { found: true, value: record };
+    }
+    const chart = chartField.found
+      ? normalizeChart(chartField.value)
+      : await readChartDataFromWasm(this.wasm);
+
+    return { info, chart };
+  }
+
+  async beginOpticalCorrection(
+    trackedWidth: number,
+    trackedHeight: number,
+    trimStartMs: number,
+    trimEndMs: number
+  ): Promise<void> {
+    const begin = requireWasmMethod(this.wasm, 'begin_optical_correction', 'Optical Correction');
+    await Promise.resolve(begin.call(this.wasm, trackedWidth, trackedHeight, trimStartMs, trimEndMs));
+  }
+
+  async feedOpticalPairs(pairs: OpticalTrackedPair[]): Promise<void> {
+    const feed = requireWasmMethod(this.wasm, 'feed_optical_pair', 'Optical Correction');
+    for (const p of pairs) {
+      feed.call(this.wasm, p.frameA, p.tsAMs, p.frameB, p.tsBMs, p.ids, p.coords);
+    }
+  }
+
+  async finishOpticalCorrection(
+    strength: number,
+    perFrame: boolean
+  ): Promise<{ info: OpticalCorrectionInfo; chart: GyroChartData }> {
+    const finish = requireWasmMethod(this.wasm, 'finish_optical_correction', 'Optical Correction');
+    const raw = await Promise.resolve(finish.call(this.wasm, strength, perFrame));
+    return this.normalizeOpticalResult(raw);
+  }
+
+  async updateOpticalCorrection(
+    enabled: boolean,
+    strength: number,
+    perFrame: boolean
+  ): Promise<{ info: OpticalCorrectionInfo; chart: GyroChartData }> {
+    const update = requireWasmMethod(this.wasm, 'update_optical_correction', 'Optical Correction');
+    const raw = await Promise.resolve(update.call(this.wasm, enabled, strength, perFrame));
+    return this.normalizeOpticalResult(raw);
+  }
+
+  async clearOpticalCorrection(): Promise<{ info: OpticalCorrectionInfo; chart: GyroChartData }> {
+    const clear = requireWasmMethod(this.wasm, 'clear_optical_correction', 'Optical Correction');
+    const raw = await Promise.resolve(clear.call(this.wasm));
+    return this.normalizeOpticalResult(raw);
+  }
+
+  async getOpticalCorrectionInfo(): Promise<OpticalCorrectionInfo> {
+    const getInfo = this.wasm.get_optical_correction_info;
+    if (typeof getInfo !== 'function') {
+      return normalizeOpticalCorrectionInfo(null);
+    }
+    const raw = await Promise.resolve(getInfo.call(this.wasm));
+    return normalizeOpticalCorrectionInfo(raw);
   }
 }

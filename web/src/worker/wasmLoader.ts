@@ -31,6 +31,25 @@ export interface WasmGyroEngineHandle {
   finish_auto_sync?(): string;
   clear_sync_points?(): void;
   set_sync_point_offset?(timestampMs: number, offsetMs: number): void;
+  get_o4_diagnostics?(): unknown;
+  begin_optical_correction?(
+    tracked_w: number,
+    tracked_h: number,
+    trim_start_ms: number,
+    trim_end_ms: number
+  ): void;
+  feed_optical_pair?(
+    frame_a: number,
+    ts_a_ms: number,
+    frame_b: number,
+    ts_b_ms: number,
+    ids: Uint32Array,
+    coords: Float32Array
+  ): void;
+  finish_optical_correction?(strength: number, per_frame: boolean): unknown;
+  update_optical_correction?(enabled: boolean, strength: number, per_frame: boolean): unknown;
+  clear_optical_correction?(): unknown;
+  get_optical_correction_info?(): unknown;
   free?(): void;
 }
 

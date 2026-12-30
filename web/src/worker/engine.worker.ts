@@ -73,6 +73,28 @@ function cloneChartForTransfer(chart: GyroChartData): {
     spikeTimestampsMs,
     syncOffsetsMs,
   };
+  const optionalFloat32Keys = [
+    'quatX',
+    'quatY',
+    'quatZ',
+    'quatW',
+    'smoothQuatX',
+    'smoothQuatY',
+    'smoothQuatZ',
+    'smoothQuatW',
+    'zoomFov',
+    'unscrubbedX',
+    'unscrubbedY',
+    'unscrubbedZ',
+  ] as const;
+  for (const key of optionalFloat32Keys) {
+    const source = chart[key];
+    if (source) {
+      const cloned = new Float32Array(source);
+      clonedChart[key] = cloned;
+      buffers.add(cloned.buffer as ArrayBuffer);
+    }
+  }
   if (chart.stats) {
     clonedChart.stats = { ...chart.stats };
   }
@@ -321,6 +343,97 @@ class WorkerEngineHost {
         );
         const cloned = cloneChartForTransfer(chart);
         return { result: cloned.chart, transfer: cloned.transfer };
+      }
+      case 'getO4Diagnostics': {
+        const engine = await this.getEngine();
+        const result = engine.getO4Diagnostics ? await engine.getO4Diagnostics() : null;
+        return { result };
+      }
+      case 'beginOpticalCorrection': {
+        const engine = await this.getEngine();
+        if (typeof engine.beginOpticalCorrection !== 'function') {
+          throw new Error('The active Gyroflux engine does not implement beginOpticalCorrection.');
+        }
+        await engine.beginOpticalCorrection(
+          request.args.trackedWidth,
+          request.args.trackedHeight,
+          request.args.trimStartMs,
+          request.args.trimEndMs
+        );
+        return { result: undefined };
+      }
+      case 'feedOpticalPairs': {
+        const engine = await this.getEngine();
+        if (typeof engine.feedOpticalPairs !== 'function') {
+          throw new Error('The active Gyroflux engine does not implement feedOpticalPairs.');
+        }
+        await engine.feedOpticalPairs(request.args.pairs);
+        return { result: undefined };
+      }
+      case 'finishOpticalCorrection': {
+        const engine = await this.getEngine();
+        if (typeof engine.finishOpticalCorrection !== 'function') {
+          throw new Error('The active Gyroflux engine does not implement finishOpticalCorrection.');
+        }
+        const result = await engine.finishOpticalCorrection(
+          request.args.strength,
+          request.args.perFrame
+        );
+        const cloned = cloneChartForTransfer(result.chart);
+        return {
+          result: { info: result.info, chart: cloned.chart },
+          transfer: cloned.transfer,
+        };
+      }
+      case 'updateOpticalCorrection': {
+        const engine = await this.getEngine();
+        if (typeof engine.updateOpticalCorrection !== 'function') {
+          throw new Error('The active Gyroflux engine does not implement updateOpticalCorrection.');
+        }
+        const result = await engine.updateOpticalCorrection(
+          request.args.enabled,
+          request.args.strength,
+          request.args.perFrame
+        );
+        const cloned = cloneChartForTransfer(result.chart);
+        return {
+          result: { info: result.info, chart: cloned.chart },
+          transfer: cloned.transfer,
+        };
+      }
+      case 'clearOpticalCorrection': {
+        const engine = await this.getEngine();
+        if (typeof engine.clearOpticalCorrection !== 'function') {
+          throw new Error('The active Gyroflux engine does not implement clearOpticalCorrection.');
+        }
+        const result = await engine.clearOpticalCorrection();
+        const cloned = cloneChartForTransfer(result.chart);
+        return {
+          result: { info: result.info, chart: cloned.chart },
+          transfer: cloned.transfer,
+        };
+      }
+      case 'getOpticalCorrectionInfo': {
+        const engine = await this.getEngine();
+        if (typeof engine.getOpticalCorrectionInfo !== 'function') {
+          return {
+            result: {
+              available: false,
+              hasCorrection: false,
+              enabled: false,
+              applied: false,
+              stale: false,
+              hasMotion: false,
+              strength: 1,
+              perFrame: false,
+              frames: 0,
+              measuredFrames: 0,
+              rmsDeg: 0,
+            },
+          };
+        }
+        const result = await engine.getOpticalCorrectionInfo();
+        return { result };
       }
       default: {
         const exhaustive: never = request;

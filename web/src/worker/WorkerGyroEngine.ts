@@ -5,6 +5,9 @@ import type {
   GyroChartData,
   GyroEngineApi,
   LensProfileSummary,
+  O4Diagnostics,
+  OpticalCorrectionInfo,
+  OpticalTrackedPair,
   StabilizationParams,
   SyncPointResult,
   SyncSettings,
@@ -286,6 +289,31 @@ export class WorkerGyroEngine implements GyroEngineApi {
         return mock.clearSyncPoints();
       case 'setSyncPointOffset':
         return mock.setSyncPointOffset(request.args.timestampMs, request.args.offsetMs);
+      case 'getO4Diagnostics': {
+        const mockApi: GyroEngineApi = mock;
+        return mockApi.getO4Diagnostics ? mockApi.getO4Diagnostics() : null;
+      }
+      case 'beginOpticalCorrection':
+        return mock.beginOpticalCorrection(
+          request.args.trackedWidth,
+          request.args.trackedHeight,
+          request.args.trimStartMs,
+          request.args.trimEndMs
+        );
+      case 'feedOpticalPairs':
+        return mock.feedOpticalPairs(request.args.pairs);
+      case 'finishOpticalCorrection':
+        return mock.finishOpticalCorrection(request.args.strength, request.args.perFrame);
+      case 'updateOpticalCorrection':
+        return mock.updateOpticalCorrection(
+          request.args.enabled,
+          request.args.strength,
+          request.args.perFrame
+        );
+      case 'clearOpticalCorrection':
+        return mock.clearOpticalCorrection();
+      case 'getOpticalCorrectionInfo':
+        return mock.getOpticalCorrectionInfo();
       default: {
         const exhaustive: never = request;
         throw new Error(`Unsupported RPC method: ${JSON.stringify(exhaustive)}`);
@@ -445,6 +473,69 @@ export class WorkerGyroEngine implements GyroEngineApi {
 
   setSyncPointOffset(timestampMs: number, offsetMs: number): Promise<GyroChartData> {
     return this.request('setSyncPointOffset', { timestampMs, offsetMs });
+  }
+
+  getO4Diagnostics(): Promise<O4Diagnostics | null> {
+    return this.request('getO4Diagnostics', undefined);
+  }
+
+  beginOpticalCorrection(
+    trackedWidth: number,
+    trackedHeight: number,
+    trimStartMs: number,
+    trimEndMs: number
+  ): Promise<void> {
+    return this.request('beginOpticalCorrection', {
+      trackedWidth,
+      trackedHeight,
+      trimStartMs,
+      trimEndMs,
+    });
+  }
+
+  feedOpticalPairs(pairs: OpticalTrackedPair[]): Promise<void> {
+    const buffers = new Set<ArrayBuffer>();
+    for (const pair of pairs) {
+      if (
+        pair.ids.byteOffset === 0 &&
+        pair.ids.byteLength === pair.ids.buffer.byteLength &&
+        pair.ids.buffer instanceof ArrayBuffer
+      ) {
+        buffers.add(pair.ids.buffer);
+      }
+      if (
+        pair.coords.byteOffset === 0 &&
+        pair.coords.byteLength === pair.coords.buffer.byteLength &&
+        pair.coords.buffer instanceof ArrayBuffer
+      ) {
+        buffers.add(pair.coords.buffer);
+      }
+    }
+    const transfer = buffers.size > 0 ? Array.from(buffers) : undefined;
+    return this.request('feedOpticalPairs', { pairs }, transfer);
+  }
+
+  finishOpticalCorrection(
+    strength: number,
+    perFrame: boolean
+  ): Promise<{ info: OpticalCorrectionInfo; chart: GyroChartData }> {
+    return this.request('finishOpticalCorrection', { strength, perFrame });
+  }
+
+  updateOpticalCorrection(
+    enabled: boolean,
+    strength: number,
+    perFrame: boolean
+  ): Promise<{ info: OpticalCorrectionInfo; chart: GyroChartData }> {
+    return this.request('updateOpticalCorrection', { enabled, strength, perFrame });
+  }
+
+  clearOpticalCorrection(): Promise<{ info: OpticalCorrectionInfo; chart: GyroChartData }> {
+    return this.request('clearOpticalCorrection', undefined);
+  }
+
+  getOpticalCorrectionInfo(): Promise<OpticalCorrectionInfo> {
+    return this.request('getOpticalCorrectionInfo', undefined);
   }
 
   dispose(): void {

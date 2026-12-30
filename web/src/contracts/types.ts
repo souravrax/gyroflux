@@ -133,6 +133,38 @@ export interface SyncWindowPlan {
   everyNthFrame: number;
 }
 
+export interface OpticalCorrectionInfo {
+  available: boolean;
+  hasCorrection: boolean;
+  enabled: boolean;
+  applied: boolean;
+  stale: boolean;
+  hasMotion: boolean;
+  strength: number;
+  perFrame: boolean;
+  frames: number;
+  measuredFrames: number;
+  rmsDeg: number;
+}
+
+export interface OpticalCorrectionProgress {
+  stage: 'decoding' | 'tracking' | 'solving' | 'done' | 'cancelled' | 'error';
+  percent: number;
+  framesProcessed: number;
+  totalFrames: number;
+  fps: number;
+  message?: string;
+}
+
+export interface OpticalTrackedPair {
+  frameA: number;
+  tsAMs: number;
+  frameB: number;
+  tsBMs: number;
+  ids: Uint32Array;
+  coords: Float32Array;
+}
+
 export interface SyncProgress {
   stage: 'decoding' | 'analyzing' | 'solving' | 'done' | 'cancelled' | 'error';
   percent: number;
@@ -141,6 +173,36 @@ export interface SyncProgress {
   syncPointIndex: number;
   totalSyncPoints: number;
   message?: string;
+}
+
+export type O4ScrubSensitivity = 'conservative' | 'balanced' | 'aggressive';
+export type O4SpikeAxis = 'pitch' | 'roll' | 'yaw';
+
+export interface O4SpikeDetail {
+  timestampMs: number;
+  axis: O4SpikeAxis;
+  peakJumpDegS: number;
+  madZ: number;
+  tailAmplitudeDegS: number;
+  tailTauMs: number;
+  excluded: boolean;
+}
+
+export interface O4Diagnostics {
+  detectedUnit: string | null;
+  isDjiO4: boolean;
+  suspectedI469d: boolean;
+  hasEmbeddedLens: boolean;
+  lensSourceLabel: string;
+  gyroSourceLabel: string;
+  isExternalGyro: boolean;
+  sampleRateHz: number;
+  scrubApplied: boolean;
+  activeScrubbedCount: number;
+  preScrubRmsDegS: number;
+  postScrubRmsDegS: number;
+  rmsReductionPct: number;
+  spikes: O4SpikeDetail[];
 }
 
 export interface VideoSummary {
@@ -158,6 +220,11 @@ export interface VideoSummary {
   detectedFormat?: string | null;
   suspectedO4I469d: boolean;
   o4SpikesDetected: number;
+  frameReadoutTimeMs?: number;
+  frameReadoutDirection?: ReadoutDirection;
+  integrationMethod?: IntegrationMethod;
+  hasEmbeddedLens?: boolean;
+  activeLensProfile?: LensProfileSummary | null;
 }
 
 export interface StabilizationStats {
@@ -228,6 +295,9 @@ export interface StabilizationParams {
   integrationMethod: IntegrationMethod;
   gyroOffsetMs: number;           // manual sync offset ms
   o4GyroScrubEnabled: boolean;    // gyro impulse filter
+  o4ScrubSensitivity: O4ScrubSensitivity;
+  o4RemoveTail: boolean;
+  o4ExcludedSpikesMs: number[];
   // Background & Advanced
   backgroundMode: BackgroundMode;
   backgroundColor: string;        // hex e.g. "#111111"
@@ -292,6 +362,9 @@ export const DEFAULT_STABILIZATION_PARAMS: StabilizationParams = {
   integrationMethod: 'vqf',
   gyroOffsetMs: 0,
   o4GyroScrubEnabled: false,
+  o4ScrubSensitivity: 'balanced',
+  o4RemoveTail: true,
+  o4ExcludedSpikesMs: [],
   backgroundMode: 'solid',
   backgroundColor: '#111111',
   backgroundMargin: 0.2,
@@ -319,6 +392,18 @@ export interface GyroChartData {
   smoothX: Float32Array;
   smoothY: Float32Array;
   smoothZ: Float32Array;
+  quatX?: Float32Array;
+  quatY?: Float32Array;
+  quatZ?: Float32Array;
+  quatW?: Float32Array;
+  smoothQuatX?: Float32Array;
+  smoothQuatY?: Float32Array;
+  smoothQuatZ?: Float32Array;
+  smoothQuatW?: Float32Array;
+  zoomFov?: Float32Array;
+  unscrubbedX?: Float32Array;
+  unscrubbedY?: Float32Array;
+  unscrubbedZ?: Float32Array;
   spikeTimestampsMs: Float64Array;
   syncOffsetsMs: Array<{ timestampMs: number; offsetMs: number }>;
   stats?: StabilizationStats;
@@ -430,4 +515,23 @@ export interface GyroEngineApi {
   finishAutoSync?(): Promise<{ points: SyncPointResult[]; chart: GyroChartData }>;
   clearSyncPoints?(): Promise<GyroChartData>;
   setSyncPointOffset?(timestampMs: number, offsetMs: number): Promise<GyroChartData>;
+  getO4Diagnostics?(): Promise<O4Diagnostics | null>;
+  beginOpticalCorrection?(
+    trackedWidth: number,
+    trackedHeight: number,
+    trimStartMs: number,
+    trimEndMs: number
+  ): Promise<void>;
+  feedOpticalPairs?(pairs: OpticalTrackedPair[]): Promise<void>;
+  finishOpticalCorrection?(
+    strength: number,
+    perFrame: boolean
+  ): Promise<{ info: OpticalCorrectionInfo; chart: GyroChartData }>;
+  updateOpticalCorrection?(
+    enabled: boolean,
+    strength: number,
+    perFrame: boolean
+  ): Promise<{ info: OpticalCorrectionInfo; chart: GyroChartData }>;
+  clearOpticalCorrection?(): Promise<{ info: OpticalCorrectionInfo; chart: GyroChartData }>;
+  getOpticalCorrectionInfo?(): Promise<OpticalCorrectionInfo>;
 }
