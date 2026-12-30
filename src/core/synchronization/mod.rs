@@ -21,13 +21,7 @@ use super::gyro_source::TimeIMU;
 
 pub mod optimsync;
 pub mod lens_delay;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod optical_motion;
-#[cfg(target_arch = "wasm32")]
-pub mod optical_motion {
-    #[derive(Clone, Default)]
-    pub struct PairKlt;
-}
 #[cfg(not(target_arch = "wasm32"))]
 mod autosync;
 #[cfg(not(target_arch = "wasm32"))]

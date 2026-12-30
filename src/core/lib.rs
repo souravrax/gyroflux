@@ -1494,13 +1494,8 @@ impl StabilizationManager {
     }
     /// The context a correction applies in, as things are now, see `optical_motion::context_checksum`
     fn optical_context(&self) -> u64 {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            use synchronization::optical_motion::{ context_checksum, measurement_params };
-            context_checksum(&measurement_params(self))
-        }
-        #[cfg(target_arch = "wasm32")]
-        { 0 }
+        use synchronization::optical_motion::{ context_checksum, measurement_params };
+        context_checksum(&measurement_params(self))
     }
     /// Brings the correction up to date with its context: a sync, a lens profile or a frame timing other than the ones
     /// it was measured with switches it off (and back on, when they come back), without `integrate` hearing of it. The

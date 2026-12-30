@@ -21,16 +21,28 @@
 
 pub mod solver;
 mod odometry;
+#[cfg(not(target_arch = "wasm32"))]
 mod tracker;
+#[cfg(not(target_arch = "wasm32"))]
 mod gpu_klt;
+#[cfg(not(target_arch = "wasm32"))]
 mod pair_klt;
+#[cfg(not(target_arch = "wasm32"))]
 pub use tracker::{ KltDevice, Tracker };
+#[cfg(not(target_arch = "wasm32"))]
 pub use pair_klt::PairKlt;
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Default)]
+pub struct PairKlt;
 
 use std::collections::{ BTreeSet, HashMap, HashSet };
 use std::ops::{ ControlFlow, RangeInclusive };
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{ Arc, atomic::{ AtomicBool, AtomicU64, Ordering::{ Relaxed, SeqCst } } };
+#[cfg(target_arch = "wasm32")]
+use std::sync::{ Arc, atomic::Ordering::SeqCst };
 use nalgebra::{ DMatrix, Matrix3, Rotation3, UnitQuaternion, Vector3 };
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
 use crate::StabilizationManager;
@@ -39,6 +51,7 @@ use crate::stabilization::{ ComputeParams, FrameTransform, undistort_points_for_
 use solver::{ BandMeasurement, SolverParams };
 
 /// Tracks kept alive per frame
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_POINTS: usize = 1500;
 /// Bands of rows (along the readout) each frame pair is measured in
 const BANDS: usize = 6;
@@ -595,7 +608,7 @@ impl Tracks {
         let first = self.entries.partition_point(|e| e.frame.index < *frames.start());
         let end = self.entries.partition_point(|e| e.frame.index <= *frames.end());
         if first >= end { return Some(Vec::new()); }
-        let per_block: Option<Vec<Vec<(usize, Vec<(u32, f32, f32)>)>>> = (first / BLOCK_FRAMES..=(end - 1) / BLOCK_FRAMES).into_par_iter().map(|block| {
+        let process_block = |block: usize| {
             if cancelled() { return None; }
             let decoded = self.decode(block).1;
             let from = block * BLOCK_FRAMES;
@@ -605,7 +618,11 @@ impl Tracks {
                 let placed = place(index, &points.iter().map(|p| p.pos).collect::<Vec<_>>());
                 (index, points.iter().zip(placed).filter_map(|(p, at)| at.map(|(x, y)| (p.id, x, y))).collect())
             }).collect())
-        }).collect();
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let per_block: Option<Vec<Vec<(usize, Vec<(u32, f32, f32)>)>>> = (first / BLOCK_FRAMES..=(end - 1) / BLOCK_FRAMES).into_par_iter().map(process_block).collect();
+        #[cfg(target_arch = "wasm32")]
+        let per_block: Option<Vec<Vec<(usize, Vec<(u32, f32, f32)>)>>> = (first / BLOCK_FRAMES..=(end - 1) / BLOCK_FRAMES).into_iter().map(process_block).collect();
         Some(per_block?.into_iter().flatten().collect())
     }
 
@@ -856,6 +873,7 @@ fn to_quat_frame(b: (f32, f32, f32)) -> Vector3<f64> {
     Vector3::new(b.0 as f64, -b.1 as f64, -b.2 as f64).normalize()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct OpticalMotionAnalysis {
     fps_scale: Option<f64>,
     scaled_fps: f64,
@@ -879,6 +897,7 @@ pub struct OpticalMotionAnalysis {
     cancelled: AtomicBool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl OpticalMotionAnalysis {
     pub fn from_manager(stab: &StabilizationManager, cancel_flag: Arc<AtomicBool>) -> Result<Self, String> {
         Self::new(stab, None, cancel_flag)
@@ -1037,6 +1056,125 @@ impl OpticalMotionAnalysis {
             frames: self.frames,
             measured_frames: measured.measured_pairs,
             generation: self.generation.1,
+            tracks: Arc::new(tracks),
+            excluded: measured.excluded,
+            states: measured.states,
+        })
+    }
+}
+
+/// Pure-Rust streaming optical analysis session for callers (such as WebGPU/WASM trackers)
+/// that supply already-tracked frame-pair correspondences (`Observation`) directly.
+pub struct OpticalPairSession {
+    fps_scale: Option<f64>,
+    scaled_fps: f64,
+    quats_checksum: u64,
+    context_checksum: u64,
+    tracking: TrackingMethod,
+    generation: u64,
+    tracks: TracksBuilder,
+    measuring: Measuring,
+    frames: usize,
+    last_frame_b: Option<usize>,
+}
+
+impl OpticalPairSession {
+    pub fn new(mgr: &StabilizationManager, track_size: (u32, u32), tracking: TrackingMethod) -> Result<Self, String> {
+        if track_size.0 == 0 || track_size.1 == 0 {
+            return Err("Track dimensions must be non-zero".into());
+        }
+        let generation = mgr.optical_generation.load(SeqCst);
+        let mut params = measurement_params(mgr);
+
+        let from_video = !mgr.gyro.read().file_metadata.read().has_motion();
+        let gyro = GyroSource::uncorrected_for_lookups(&mgr.gyro, !from_video);
+        if !from_video && gyro.quaternions.len() < 2 {
+            return Err("No motion data to correct".into());
+        }
+        let quats_checksum = optical_correction::checksum(&gyro.quaternions);
+        params.gyro = Arc::new(parking_lot::RwLock::new(gyro));
+        let context_checksum = context_checksum(&params);
+
+        let (fps_scale, scaled_fps, horizontal_readout) = {
+            let p = mgr.params.read();
+            (p.fps_scale, p.get_scaled_fps(), p.frame_readout_direction.is_horizontal())
+        };
+        let (k, ..) = FrameTransform::get_lens_data_at_timestamp(&params, 0.0, false);
+        let focal_px = k[(0, 0)] * track_size.0 as f64 / params.width.max(1) as f64;
+        let setup = Setup { params, horizontal_readout, track_size, focal_px, from_video };
+        Ok(Self {
+            fps_scale,
+            scaled_fps,
+            quats_checksum,
+            context_checksum,
+            tracking,
+            generation,
+            tracks: Default::default(),
+            measuring: Measuring::new(setup, Default::default()),
+            frames: 0,
+            last_frame_b: None,
+        })
+    }
+
+    pub fn push_pair(&mut self, frame_a: usize, ts_a_ms: f64, frame_b: usize, ts_b_ms: f64, mut obs: Vec<Observation>) {
+        let scale = self.fps_scale.unwrap_or(1.0);
+        let ts_a = ts_a_ms / scale;
+        let ts_b = ts_b_ms / scale;
+
+        if self.measuring.setup.focal_px <= 0.0 {
+            let setup = &mut self.measuring.setup;
+            let (k, ..) = FrameTransform::get_lens_data_at_timestamp(&setup.params, ts_a, false);
+            setup.focal_px = k[(0, 0)] * setup.track_size.0 as f64 / setup.params.width.max(1) as f64;
+        }
+
+        if self.last_frame_b != Some(frame_a) {
+            self.frames += 1;
+        }
+        self.frames += 1;
+        self.last_frame_b = Some(frame_b);
+
+        if obs.is_empty() {
+            return;
+        }
+        if !self.measuring.setup.params.gyro.read().frames_of_one_part(frame_a, frame_b) {
+            return;
+        }
+        obs.sort_unstable_by_key(|o| o.id);
+        obs.dedup_by_key(|o| o.id);
+
+        let a = self.measuring.frame(frame_a, ts_a);
+        let b = self.measuring.frame(frame_b, ts_b);
+        let pair = self.tracks.push(a, b, obs, self.measuring.setup.track_size);
+        self.measuring.push(pair);
+    }
+
+    pub fn finish(mut self) -> Result<OpticalMeasurements, String> {
+        self.measuring.process(true);
+        if self.measuring.measurements.is_empty() {
+            return Err("Not enough of the image could be tracked".into());
+        }
+        let points = self.tracks.observations;
+        let (setup, measured) = self.measuring.finish(self.quats_checksum);
+        let tracks = self.tracks.finish(setup);
+        ::log::info!(
+            "Optical analysis (pair session): {} frames, {} measured pairs, {} band measurements, {} tracked points kept in {:.1} MB{}",
+            self.frames,
+            measured.measured_pairs,
+            measured.bands.len(),
+            points,
+            tracks.size() as f64 / 1e6,
+            if tracks.setup.from_video { ", motion from the video" } else { "" }
+        );
+        Ok(OpticalMeasurements {
+            bands: measured.bands,
+            scaled_fps: self.scaled_fps,
+            quats_checksum: measured.quats_checksum,
+            context_checksum: self.context_checksum,
+            video_base: measured.video_base,
+            tracking: self.tracking,
+            frames: self.frames,
+            measured_frames: measured.measured_pairs,
+            generation: self.generation,
             tracks: Arc::new(tracks),
             excluded: measured.excluded,
             states: measured.states,
@@ -1250,7 +1388,11 @@ impl Measuring {
         let gyro = self.setup.params.gyro.clone();
         let vision = &self.vision;
         let (window, window_from) = (&self.window, self.window_from);
-        let fits: Vec<(usize, BandMeasurement, &Vec<usize>, Vec<f64>)> = groups.par_iter().filter_map(|(&(seq, _), idx)| {
+        #[cfg(not(target_arch = "wasm32"))]
+        let groups_iter = groups.par_iter();
+        #[cfg(target_arch = "wasm32")]
+        let groups_iter = groups.iter();
+        let fits: Vec<(usize, BandMeasurement, &Vec<usize>, Vec<f64>)> = groups_iter.filter_map(|(&(seq, _), idx)| {
             let gyro = gyro.read();
             let pair = &window[seq - window_from];
             fit_band(&derived, &rhp, idx, floor, &gyro, vision, (pair.a.index, pair.b.index)).map(|(mut m, w)| { m.pair = seq; (seq, m, idx, w) })
@@ -1294,7 +1436,7 @@ impl Measuring {
         let horizontal = self.setup.horizontal_readout;
         let track_rows = if horizontal { size.0 } else { size.1 }.max(1) as f32;
         let (vision, excluded) = (&self.vision, &self.excluded);
-        let per_pair: Vec<Vec<Derived>> = pairs.par_iter().map(|pair| {
+        let derive_pair = |pair: &Pair| {
             let obs: Vec<(usize, &Observation)> = pair.obs.iter().enumerate().filter(|(_, o)| !excluded.contains(&o.id)).collect();
             let pts_a: Vec<(f32, f32)> = obs.iter().map(|(_, o)| (o.a[0], o.a[1])).collect();
             let pts_b: Vec<(f32, f32)> = obs.iter().map(|(_, o)| (o.b[0], o.b[1])).collect();
@@ -1318,7 +1460,11 @@ impl Measuring {
                 out.push(Derived { id: o.id, seq: pair.seq, k: *k as u32, band, p, r: vb - p, ta_ms: ta, tb_ms: tb });
             }
             out
-        }).collect();
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let per_pair: Vec<Vec<Derived>> = pairs.par_iter().map(derive_pair).collect();
+        #[cfg(target_arch = "wasm32")]
+        let per_pair: Vec<Vec<Derived>> = pairs.iter().map(derive_pair).collect();
         per_pair.into_iter().flatten().collect()
     }
 
